@@ -261,14 +261,22 @@ root=Path(sys.argv[1]); count=int(sys.argv[2])
 for index in range(count):
  middle=os.fork()
  if middle==0:
+  original_parent=os.getpid()
   if os.fork()==0:
-   time.sleep(.2)
-   (root/('orphan-%d'%index)).write_text('%d %d'%(os.getpid(),os.getppid()))
+   while os.getppid()==original_parent:
+    time.sleep(.01)
+   record=root/('orphan-%d'%index)
+   pending=record.with_suffix('.tmp')
+   pending.write_text('%d %d'%(os.getpid(),os.getppid()))
+   pending.replace(record)
    os._exit(0)
   os._exit(0)
  os.waitpid(middle,0)
-(root/'command.pid').write_text(str(os.getpid()))
-time.sleep(30)
+pending=root/'command.tmp'
+pending.write_text(str(os.getpid()))
+pending.replace(root/'command.pid')
+while True:
+ time.sleep(60)
 '''
 
 
@@ -335,9 +343,11 @@ class AdoptedDescendantTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         broker_pid = json.loads(result.stdout)['broker_pid']
         self.broker = os.pidfd_open(broker_pid)
-        until = time.monotonic() + 5
+        until = time.monotonic() + 60
         orphans = [self.root / ('orphan-%d' % index) for index in range(self.COUNT)]
-        while time.monotonic() < until and not all(path.exists() for path in orphans):
+        expected = [self.root / 'command.pid', *orphans]
+        while missing := [path.name for path in expected if not path.exists()]:
+            self.assertLess(time.monotonic(), until, f'missing fixture records: {missing}')
             time.sleep(.02)
         records = [tuple(map(int, path.read_text().split())) for path in orphans]
         # Control: every orphan really was adopted by this broker, not by init.
