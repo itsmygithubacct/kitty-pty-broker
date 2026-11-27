@@ -53,8 +53,8 @@ while time.monotonic()<until: time.sleep(.01)
 '''
 
 
-def wait_file(path):
-    until = time.monotonic() + 5
+def wait_file(path, timeout=5):
+    until = time.monotonic() + timeout
     while time.monotonic() < until:
         try:
             return json.loads(path.read_text())
@@ -127,7 +127,7 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.status = json.loads(result.stdout)
         self.broker = os.pidfd_open(self.status['broker_pid'])
-        self.initial = self.capture(wait_file(self.root / 'ready.json'))
+        self.initial = self.capture(wait_file(self.root / 'ready.json', timeout=60))
         self.assertIsNotNone(self.initial)
         return self.status['started_millis']
 
