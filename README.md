@@ -210,7 +210,15 @@ bytes and never emits a terminal reset.
   forced back to `0600`, brought within the configured limit immediately, and
   then continued rather than replaced, so a recovered pane keeps its bounded
   history. Transcript failures are non-fatal: the broker closes the log and
-  the pane keeps running.
+  the pane keeps running. They are not silent either: `run` warns once when the
+  transcript cannot be opened, and `status`/`list` report a transcript stopped
+  by a later write error (`kpb_status.transcript_state` and
+  `transcript_error`; `"transcript"` and `"transcript_error"` in JSON).
+- One live session writes a given transcript. The broker holds an exclusive
+  lock on the file while it is open, so a second session pointed at the same
+  file is refused it (reported as in use by another session) instead of
+  overwriting the first one's output. The lock ends with the session, so a
+  later session can continue the file.
 
 Elision makes a default transcript a faithful record of *text*, not a byte-exact
 capture of the stream. Use `keep` when the graphics bytes themselves are the

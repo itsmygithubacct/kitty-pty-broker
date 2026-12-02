@@ -48,6 +48,8 @@ typedef struct {
     int error_number;
     int64_t broker_pid;
     int64_t child_pid;
+    int transcript_state;
+    int transcript_error;
 } server_ready;
 
 typedef struct {
@@ -131,6 +133,8 @@ typedef struct {
     int transcript_graphics;
     int transcript_scan;
     uint64_t transcript_elided;
+    int transcript_state;
+    int transcript_error;
     bool terminate_requested;
     uint64_t terminate_deadline;
     frame_queue client_out;
@@ -495,6 +499,14 @@ status_to_wire(const server_state *server, kpb_wire_status *wire) {
     copy_string(wire->session_id, sizeof wire->session_id, server->session_id);
     copy_string(wire->cwd, sizeof wire->cwd, server->cwd);
     copy_string(wire->command, sizeof wire->command, server->command);
+}
+
+static void
+status_to_wire_ext(const server_state *server, kpb_wire_status_ext *wire) {
+    memset(wire, 0, sizeof *wire);
+    status_to_wire(server, &wire->base);
+    wire->transcript_state = htonl((uint32_t)server->transcript_state);
+    wire->transcript_error = (int32_t)htonl((uint32_t)server->transcript_error);
 }
 
 static kpb_result
@@ -1586,6 +1598,17 @@ handle_new_connection(server_state *server) {
         close(fd);
         return;
     }
+    if (type == KPB_FRAME_STATUS && payload_size == sizeof(kpb_wire_status_request)) {
+        kpb_wire_status_request request;
+        memcpy(&request, payload, sizeof request);
+        if (ntohl(request.version) == KPB_STATUS_EXT_VERSION) {
+            kpb_wire_status_ext status;
+            status_to_wire_ext(server, &status);
+            (void)send_frame(fd, KPB_FRAME_STATUS_REPLY, &status, sizeof status);
+            close(fd);
+            return;
+        }
+    }
     if (type == KPB_FRAME_TERMINATE && payload_size == 0) {
         (void)send_frame(fd, KPB_FRAME_ACK, NULL, 0);
         close(fd);
@@ -1721,14 +1744,22 @@ handle_observer_frame(server_state *server, size_t slot) {
     }
 }
 
+static void
+transcript_failed(server_state *server, int error) {
+    if (server->transcript_fd >= 0) close(server->transcript_fd);
+    server->transcript_fd = -1;
+    server->transcript_state = KPB_TRANSCRIPT_FAILED;
+    server->transcript_error = error ? error : EIO;
+}
+
 static int
 forward_pty_output(server_state *server, const unsigned char *data, size_t size) {
     if (append_journal(server, data, size) != 0) return -1;
     /* A transcript is best-effort: a full disk or a revoked directory must
-     * not take down a live shell. */
+     * not take down a live shell.  The failure is kept for status, and
+     * closing the descriptor releases the writer lock. */
     if (append_transcript(server, data, size) != 0) {
-        close(server->transcript_fd);
-        server->transcript_fd = -1;
+        transcript_failed(server, errno);
     }
     /* During a replay these bytes are already covered by the replay itself,
      * which reads them back out of the journal; queueing them here too would
@@ -2173,33 +2204,45 @@ server_main(const kpb_spawn_options *options, const char *session_id, int ready_
          * Linux pwrite() ignores the offset on an O_APPEND descriptor and
          * appends instead, which would corrupt rotation.  O_NOFOLLOW stops a
          * planted symlink from redirecting session output.  A transcript that
-         * cannot be opened is reported by its absence, never by refusing to
-         * start the pane. */
+         * cannot be opened never refuses the pane; the error travels back in
+         * the readiness reply and stays visible in status.
+         *
+         * Each writer holds an exclusive lock on the inode from before it
+         * sizes, seeks or rotates the file until it closes it: two live
+         * sessions sharing one transcript would otherwise each write from
+         * their own offset over the other's output.  The lock belongs to the
+         * open file description, so it is released when the broker exits and
+         * a later session can continue the same file. */
         struct stat transcript_status;
+        server.transcript_state = KPB_TRANSCRIPT_WRITING;
         server.transcript_fd = open(
             options->transcript_path,
             O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
             0600
         );
-        if (server.transcript_fd >= 0) {
-            if (fstat(server.transcript_fd, &transcript_status) == 0 &&
-                S_ISREG(transcript_status.st_mode) &&
-                transcript_status.st_uid == geteuid() &&
-                fchmod(server.transcript_fd, 0600) == 0 &&
-                lseek(server.transcript_fd, 0, SEEK_END) >= 0) {
-                server.transcript_bytes = (uint64_t)transcript_status.st_size;
-                if (server.transcript_limit &&
-                    server.transcript_bytes > server.transcript_limit) {
-                    uint64_t keep = server.transcript_limit -
-                        server.transcript_limit / 4U;
-                    if (rotate_transcript(&server, keep) != 0) {
-                        close(server.transcript_fd);
-                        server.transcript_fd = -1;
-                    }
+        if (server.transcript_fd < 0) {
+            transcript_failed(&server, errno);
+        } else if (flock(server.transcript_fd, LOCK_EX | LOCK_NB) != 0) {
+            transcript_failed(
+                &server, errno == EWOULDBLOCK ? KPB_TRANSCRIPT_ERROR_BUSY : errno);
+        } else if (fstat(server.transcript_fd, &transcript_status) != 0) {
+            transcript_failed(&server, errno);
+        } else if (!S_ISREG(transcript_status.st_mode)) {
+            transcript_failed(&server, EINVAL);
+        } else if (transcript_status.st_uid != geteuid()) {
+            transcript_failed(&server, EPERM);
+        } else if (fchmod(server.transcript_fd, 0600) != 0 ||
+                   lseek(server.transcript_fd, 0, SEEK_END) < 0) {
+            transcript_failed(&server, errno);
+        } else {
+            server.transcript_bytes = (uint64_t)transcript_status.st_size;
+            if (server.transcript_limit &&
+                server.transcript_bytes > server.transcript_limit) {
+                uint64_t keep = server.transcript_limit -
+                    server.transcript_limit / 4U;
+                if (rotate_transcript(&server, keep) != 0) {
+                    transcript_failed(&server, errno);
                 }
-            } else {
-                close(server.transcript_fd);
-                server.transcript_fd = -1;
             }
         }
     }
@@ -2228,6 +2271,8 @@ server_main(const kpb_spawn_options *options, const char *session_id, int ready_
     memset(&ready, 0, sizeof ready);
     ready.broker_pid = getpid();
     ready.child_pid = server.child_pid;
+    ready.transcript_state = server.transcript_state;
+    ready.transcript_error = server.transcript_error;
     if (write_all_fd(ready_fd, &ready, sizeof ready) < 0) goto fail_after_ready;
     close(ready_fd);
     exit_code = server_loop(&server);
@@ -2484,6 +2529,8 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
             copy_string(status->session_id, sizeof status->session_id, session_id);
             status->broker_pid = (pid_t)ready.broker_pid;
             status->child_pid = (pid_t)ready.child_pid;
+            status->transcript_state = ready.transcript_state;
+            status->transcript_error = ready.transcript_error;
         }
     }
     return KPB_OK;
@@ -2764,30 +2811,59 @@ kpb_detach(kpb_connection *connection) {
     connection->fd = -1;
 }
 
+/* One status round trip.  `request` selects the extended reply; NULL sends
+ * the plain request every broker understands. */
+static kpb_result
+query_status_once(
+    const char *runtime_dir,
+    const char *session_id,
+    const kpb_wire_status_request *request,
+    kpb_wire_status_ext *wire,
+    uint32_t *payload_size
+) {
+    uint16_t type;
+    int fd;
+    kpb_result result = connect_session(runtime_dir, session_id, &fd);
+    if (result != KPB_OK) return result;
+    result = send_frame(
+        fd, KPB_FRAME_STATUS, request, request ? (uint32_t)sizeof *request : 0U);
+    if (result == KPB_OK) {
+        result = receive_frame(fd, &type, wire, sizeof *wire, payload_size);
+        if (result == KPB_OK && type != KPB_FRAME_STATUS_REPLY) {
+            result = KPB_ERR_PROTOCOL;
+        }
+    }
+    close(fd);
+    return result;
+}
+
 kpb_result
 kpb_query_status(
     const char *runtime_dir,
     const char *session_id,
     kpb_status *status
 ) {
-    kpb_wire_status wire;
-    uint16_t type;
-    uint32_t payload_size;
-    int fd;
+    kpb_wire_status_request request;
+    kpb_wire_status_ext wire;
+    uint32_t payload_size = 0;
     kpb_result result;
     if (!status) return KPB_ERR_INVALID;
-    result = connect_session(runtime_dir, session_id, &fd);
-    if (result != KPB_OK) return result;
-    result = send_frame(fd, KPB_FRAME_STATUS, NULL, 0);
-    if (result == KPB_OK) {
-        result = receive_frame(fd, &type, &wire, sizeof wire, &payload_size);
-        if (result == KPB_OK &&
-            (type != KPB_FRAME_STATUS_REPLY || payload_size != sizeof wire)) {
-            result = KPB_ERR_PROTOCOL;
+    request.version = htonl(KPB_STATUS_EXT_VERSION);
+    result = query_status_once(runtime_dir, session_id, &request, &wire, &payload_size);
+    if (result == KPB_OK && payload_size == sizeof wire) {
+        result = wire_to_status(&wire.base, status);
+        if (result == KPB_OK) {
+            status->transcript_state = (int)ntohl(wire.transcript_state);
+            status->transcript_error = (int)ntohl((uint32_t)wire.transcript_error);
         }
+        return result;
     }
-    close(fd);
-    return result == KPB_OK ? wire_to_status(&wire, status) : result;
+    if (result != KPB_OK && result != KPB_ERR_PROTOCOL) return result;
+    /* A broker from an earlier build refuses the extended request; ask the
+     * way it understands.  It has nothing to say about its transcript. */
+    result = query_status_once(runtime_dir, session_id, NULL, &wire, &payload_size);
+    if (result == KPB_OK && payload_size != sizeof wire.base) result = KPB_ERR_PROTOCOL;
+    return result == KPB_OK ? wire_to_status(&wire.base, status) : result;
 }
 
 kpb_result

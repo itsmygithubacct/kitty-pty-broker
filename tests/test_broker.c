@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -49,6 +50,7 @@ static const char *test_program;
 
 static void wait_for_session_end(const char *session_id);
 static void wait_for_pid_gone(pid_t pid);
+static void terminate_and_reap(const char *session_id);
 static void raw_write(int fd, const void *data, size_t size);
 
 static void
@@ -684,6 +686,135 @@ test_existing_transcript_is_private_and_bounded_immediately(void) {
         usleep(50000);
     }
     CHECK(attempt < 40);
+    CHECK(unlink(transcript) == 0);
+}
+
+static bool
+file_contains(const char *path, const char *needle) {
+    static char data[65536];
+    size_t size;
+    FILE *stream = fopen(path, "r");
+    if (!stream) return false;
+    size = fread(data, 1, sizeof data, stream);
+    fclose(stream);
+    return memmem(data, size, needle, strlen(needle)) != NULL;
+}
+
+static void
+spawn_transcript_session(
+    const char *session_id, char *const *command, const char *transcript,
+    kpb_status *status
+) {
+    kpb_spawn_options options;
+    kpb_spawn_options_init(&options);
+    options.runtime_dir = runtime_dir;
+    options.session_id = session_id;
+    options.cwd = "/tmp";
+    options.argv = command;
+    options.transcript_path = transcript;
+    CHECK(kpb_spawn(&options, status) == KPB_OK);
+}
+
+/* A transcript that cannot be opened is reported, not silently absent, and
+ * the pane still runs. */
+static void
+test_transcript_open_failure_is_reported(void) {
+    char *command[] = {"/bin/sh", "-c", "printf 'HELLO\\n'; exec sleep 30", NULL};
+    char transcript[KPB_PATH_MAX];
+    kpb_status status;
+
+    CHECK(snprintf(transcript, sizeof transcript, "%s/no-such-directory/log", runtime_dir) <
+          (int)sizeof transcript);
+    spawn_transcript_session("nologdir", command, transcript, &status);
+    CHECK(status.transcript_state == KPB_TRANSCRIPT_FAILED);
+    CHECK(status.transcript_error == ENOENT);
+    CHECK(kpb_query_status(runtime_dir, "nologdir", &status) == KPB_OK);
+    CHECK(status.transcript_state == KPB_TRANSCRIPT_FAILED);
+    CHECK(status.transcript_error == ENOENT);
+    terminate_and_reap("nologdir");
+}
+
+/* Two live sessions must not share one transcript: the second is refused
+ * the writer lock and reports it, the first's output survives, and once the
+ * first is gone the same file can be continued. */
+static void
+test_transcript_has_one_live_writer(void) {
+    char *first[] = {"/bin/sh", "-c", "printf 'first\\n'; exec sleep 30", NULL};
+    char *other[] = {"/bin/sh", "-c", "printf 'other\\n'", NULL};
+    char *third[] = {"/bin/sh", "-c", "printf 'third\\n'", NULL};
+    char transcript[KPB_PATH_MAX];
+    kpb_status status;
+    int attempt;
+
+    CHECK(snprintf(transcript, sizeof transcript, "%s/shared.log", runtime_dir) <
+          (int)sizeof transcript);
+    spawn_transcript_session("share1", first, transcript, &status);
+    CHECK(status.transcript_state == KPB_TRANSCRIPT_WRITING);
+    for (attempt = 0; attempt < 200 && !file_contains(transcript, "first"); attempt++) {
+        usleep(10000);
+    }
+    CHECK(file_contains(transcript, "first"));
+
+    spawn_transcript_session("share2", other, transcript, &status);
+    CHECK(status.transcript_state == KPB_TRANSCRIPT_FAILED);
+    CHECK(status.transcript_error == KPB_TRANSCRIPT_ERROR_BUSY);
+    wait_for_session_end("share2");
+    CHECK(file_contains(transcript, "first"));
+    CHECK(!file_contains(transcript, "other"));
+
+    terminate_and_reap("share1");
+    spawn_transcript_session("share3", third, transcript, &status);
+    CHECK(status.transcript_state == KPB_TRANSCRIPT_WRITING);
+    wait_for_session_end("share3");
+    CHECK(file_contains(transcript, "first"));
+    CHECK(file_contains(transcript, "third"));
+    CHECK(unlink(transcript) == 0);
+}
+
+/* A write error after a good start stops the transcript, keeps the pane, and
+ * shows in status with its errno.  The file-size limit is inherited by the
+ * broker; the journal stays far below it. */
+static void
+test_transcript_write_failure_is_reported(void) {
+    char *command[] = {(char *)test_program, "--writer-child", NULL};
+    char transcript[KPB_PATH_MAX];
+    kpb_spawn_options options;
+    kpb_status status;
+    struct rlimit saved;
+    struct rlimit limited;
+    void (*saved_xfsz)(int);
+    int attempt;
+
+    CHECK(snprintf(transcript, sizeof transcript, "%s/limited.log", runtime_dir) <
+          (int)sizeof transcript);
+    kpb_spawn_options_init(&options);
+    options.runtime_dir = runtime_dir;
+    options.session_id = "loglimit";
+    options.cwd = "/tmp";
+    options.argv = command;
+    options.journal_limit = 64U * 1024U;
+    options.transcript_path = transcript;
+    options.transcript_limit = 0;
+    CHECK(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    limited = saved;
+    limited.rlim_cur = 256U * 1024U;
+    saved_xfsz = signal(SIGXFSZ, SIG_IGN);
+    CHECK(saved_xfsz != SIG_ERR);
+    CHECK(setrlimit(RLIMIT_FSIZE, &limited) == 0);
+    CHECK(kpb_spawn(&options, &status) == KPB_OK);
+    CHECK(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+    CHECK(signal(SIGXFSZ, saved_xfsz) != SIG_ERR);
+    CHECK(status.transcript_state == KPB_TRANSCRIPT_WRITING);
+
+    for (attempt = 0; attempt < 500; attempt++) {
+        CHECK(kpb_query_status(runtime_dir, "loglimit", &status) == KPB_OK);
+        if (status.transcript_state == KPB_TRANSCRIPT_FAILED) break;
+        usleep(10000);
+    }
+    CHECK(status.transcript_state == KPB_TRANSCRIPT_FAILED);
+    CHECK(status.transcript_error == EFBIG);
+    CHECK(kill(status.child_pid, 0) == 0);
+    terminate_and_reap("loglimit");
     CHECK(unlink(transcript) == 0);
 }
 
@@ -2838,6 +2969,9 @@ main(int argc, char **argv) {
     RUN(test_transcript_scanner_boundaries_and_dense_markers);
     RUN(test_existing_transcript_is_private_and_bounded_immediately);
     RUN(test_transcript_rotates_and_keeps_newest);
+    RUN(test_transcript_open_failure_is_reported);
+    RUN(test_transcript_has_one_live_writer);
+    RUN(test_transcript_write_failure_is_reported);
     RUN(test_transcript_captures_output_written_just_before_exit);
     RUN(test_transcript_absent_by_default);
     RUN(test_large_input_backpressure);

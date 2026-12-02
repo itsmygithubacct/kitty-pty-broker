@@ -141,4 +141,21 @@ typedef struct {
     char command[512];
 } kpb_wire_status;
 
+/* An extended status request.  A plain STATUS frame has no payload and gets a
+ * plain kpb_wire_status, which is all an older peer on either side ever sees.
+ * A client that sends this payload gets kpb_wire_status_ext; a broker from an
+ * earlier build answers it with an error, and the client then asks again the
+ * plain way. */
+#define KPB_STATUS_EXT_VERSION 2U
+
+typedef struct {
+    uint32_t version;   /* KPB_STATUS_EXT_VERSION */
+} kpb_wire_status_request;
+
+typedef struct {
+    kpb_wire_status base;
+    uint32_t transcript_state;   /* kpb_transcript_state */
+    int32_t transcript_error;    /* errno of the failure, 0 when none */
+} kpb_wire_status_ext;
+
 #endif

@@ -72,4 +72,16 @@ chmod 500 "$work/kitty-pty-broker"
     done
 ) || exit 1
 
+# A transcript that cannot be opened is reported once by run, and the pane
+# still starts.
+warnings=$("$cli" --runtime-dir "$work/rt" run --id nolog --transcript "$work/missing/log" \
+    -- true </dev/null 2>&1 >/dev/null)
+case $warnings in
+    *"transcript $work/missing/log: No such file or directory"*) ;;
+    *)
+        printf 'run did not report the transcript failure: %s\n' "$warnings" >&2
+        exit 1
+        ;;
+esac
+
 printf 'kitty-pty-broker CLI runtime tests passed\n'

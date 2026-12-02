@@ -295,6 +295,30 @@ json_string(const char *value) {
     putchar('"');
 }
 
+static const char *
+transcript_error_text(int error) {
+    return error == KPB_TRANSCRIPT_ERROR_BUSY ? "in use by another session" : strerror(error);
+}
+
+static const char *
+transcript_state_name(int state) {
+    switch (state) {
+        case KPB_TRANSCRIPT_WRITING: return "writing";
+        case KPB_TRANSCRIPT_FAILED: return "failed";
+        default: return "off";
+    }
+}
+
+/* Human output keeps its columns; a failed transcript is a warning on
+ * stderr so nothing that parses stdout changes. */
+static void
+warn_transcript(const kpb_status *status) {
+    if (status->transcript_state != KPB_TRANSCRIPT_FAILED) return;
+    fprintf(
+        stderr, "kitty-pty-broker: %s: transcript stopped: %s\n",
+        status->session_id, transcript_error_text(status->transcript_error));
+}
+
 static void
 print_status_json(const kpb_status *status) {
     fputs("{\"id\":", stdout);
@@ -318,6 +342,12 @@ print_status_json(const kpb_status *status) {
     json_string(status->cwd);
     fputs(",\"command\":", stdout);
     json_string(status->command);
+    printf(",\"transcript\":\"%s\",\"transcript_error\":", transcript_state_name(status->transcript_state));
+    if (status->transcript_state == KPB_TRANSCRIPT_FAILED) {
+        json_string(transcript_error_text(status->transcript_error));
+    } else {
+        fputs("null", stdout);
+    }
     putchar('}');
 }
 
@@ -340,6 +370,7 @@ print_list_item(const kpb_status *status, void *opaque) {
             (long)status->child_pid,
             status->command
         );
+        warn_transcript(status);
     }
     context->first = false;
     return 0;
@@ -476,6 +507,13 @@ main(int argc, char **argv) {
         options.ypixel = size.ws_ypixel;
         result = kpb_spawn(&options, &status);
         if (result != KPB_OK) return report_result("start session", result);
+        if (status.transcript_state == KPB_TRANSCRIPT_FAILED) {
+            /* The pane runs regardless; say once, before the bridge takes the
+             * terminal, that its history is not being kept. */
+            fprintf(
+                stderr, "kitty-pty-broker: transcript %s: %s; continuing without it\n",
+                options.transcript_path, transcript_error_text(status.transcript_error));
+        }
         return bridge(runtime_dir, id, NULL);
     }
     if (strcmp(command, "observe") == 0) {

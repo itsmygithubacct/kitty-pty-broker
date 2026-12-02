@@ -2,6 +2,7 @@
 #define KITTY_PTY_BROKER_H
 
 #include <stddef.h>
+#include <errno.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -39,6 +40,19 @@ typedef enum {
     KPB_TRANSCRIPT_GRAPHICS_ELIDE = 0,
     KPB_TRANSCRIPT_GRAPHICS_KEEP = 1
 } kpb_transcript_graphics;
+
+/* What became of a requested transcript.  A transcript is best-effort and
+ * never stops the pane, so a failure is reported here instead: an open error
+ * at spawn (including KPB_TRANSCRIPT_ERROR_BUSY when another live session
+ * already writes the same file) or a later write error. */
+typedef enum {
+    KPB_TRANSCRIPT_OFF = 0,
+    KPB_TRANSCRIPT_WRITING = 1,
+    KPB_TRANSCRIPT_FAILED = 2
+} kpb_transcript_state;
+
+/* transcript_error when another session holds the transcript's writer lock. */
+#define KPB_TRANSCRIPT_ERROR_BUSY EBUSY
 
 typedef enum {
     KPB_OK = 0,
@@ -87,6 +101,10 @@ typedef struct {
     unsigned short columns;
     char cwd[KPB_PATH_MAX];
     char command[KPB_COMMAND_MAX];
+    /* kpb_transcript_state, and the errno that stopped the transcript.  A
+     * broker from an earlier build cannot report these and reads as OFF. */
+    int transcript_state;
+    int transcript_error;
 } kpb_status;
 
 typedef enum {
