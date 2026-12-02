@@ -84,4 +84,45 @@ case $warnings in
         ;;
 esac
 
+# Command summaries: controls must not reach the terminal raw, and JSON must
+# stay valid UTF-8 even when the stored command ends mid-character.  The
+# argument is sized so the 511-byte command field cuts an e-acute in half.
+esc=$(printf '\033')
+acute=$(printf '\303\251')
+arg="${esc}[2J$(printf '\n\t')AB"
+count=0
+while [ "$count" -lt 300 ]; do
+    arg="$arg$acute"
+    count=$((count + 1))
+done
+"$cli" --runtime-dir "$work/rt" run --id ctl -- sh -c 'sleep 5' x "$arg" </dev/null >/dev/null 2>&1
+"$cli" --runtime-dir "$work/rt" status ctl --json >"$work/status.json"
+"$cli" --runtime-dir "$work/rt" status ctl >"$work/status.txt"
+"$cli" --runtime-dir "$work/rt" list >"$work/list.txt"
+"$cli" --runtime-dir "$work/rt" kill ctl >/dev/null 2>&1
+if ! iconv -f UTF-8 -t UTF-8 "$work/status.json" >/dev/null 2>&1; then
+    echo "status --json is not valid UTF-8" >&2
+    exit 1
+fi
+if ! grep -q 'x \\u001b\[2J\\n\\tAB' "$work/status.json"; then
+    echo "status --json lost the escaped command" >&2
+    exit 1
+fi
+if command -v python3 >/dev/null 2>&1 &&
+    ! python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' \
+        "$work/status.json"; then
+    echo "status --json does not parse" >&2
+    exit 1
+fi
+for output in "$work/status.txt" "$work/list.txt"; do
+    if grep -q "$esc" "$output" || [ "$(wc -l <"$output")" -ne 1 ]; then
+        echo "human output carries raw controls: $output" >&2
+        exit 1
+    fi
+    if ! grep -q 'x \\x1b\[2J\\n\\tAB' "$output"; then
+        echo "human output does not show the escaped command: $output" >&2
+        exit 1
+    fi
+done
+
 printf 'kitty-pty-broker CLI runtime tests passed\n'

@@ -273,26 +273,111 @@ parse_cursor(const char *text, uint64_t *epoch, uint64_t *offset) {
     return parse_u64_prefix(text, offset, &end) == 0 && *end == '\0' ? 0 : -1;
 }
 
+/* Length of the well-formed UTF-8 sequence at `text`, or 0 when the bytes
+ * there are not one: a stray continuation byte, an overlong form, a
+ * surrogate, a value past U+10FFFF, or a sequence cut short - the command
+ * field is truncated at a byte limit and can end mid-character. */
+static size_t
+utf8_sequence_length(const unsigned char *text, unsigned int *codepoint) {
+    unsigned int value;
+    size_t length;
+    size_t index;
+    if (text[0] < 0x80U) {
+        *codepoint = text[0];
+        return 1;
+    }
+    if (text[0] >= 0xc2U && text[0] <= 0xdfU) {
+        length = 2;
+        value = text[0] & 0x1fU;
+    } else if (text[0] >= 0xe0U && text[0] <= 0xefU) {
+        length = 3;
+        value = text[0] & 0x0fU;
+    } else if (text[0] >= 0xf0U && text[0] <= 0xf4U) {
+        length = 4;
+        value = text[0] & 0x07U;
+    } else {
+        return 0;
+    }
+    for (index = 1; index < length; index++) {
+        if ((text[index] & 0xc0U) != 0x80U) return 0;
+        value = (value << 6) | (text[index] & 0x3fU);
+    }
+    if ((length == 3 && value < 0x800U) || (length == 4 && value < 0x10000U) ||
+        value > 0x10ffffU || (value >= 0xd800U && value <= 0xdfffU)) {
+        return 0;
+    }
+    *codepoint = value;
+    return length;
+}
+
+/* A JSON string that is always valid UTF-8: malformed or truncated input
+ * becomes U+FFFD rather than invalidating the whole document. */
 static void
 json_string(const char *value) {
     const unsigned char *cursor = (const unsigned char *)value;
     putchar('"');
     while (*cursor) {
+        unsigned int codepoint;
+        size_t length;
         switch (*cursor) {
-            case '"': fputs("\\\"", stdout); break;
-            case '\\': fputs("\\\\", stdout); break;
-            case '\b': fputs("\\b", stdout); break;
-            case '\f': fputs("\\f", stdout); break;
-            case '\n': fputs("\\n", stdout); break;
-            case '\r': fputs("\\r", stdout); break;
-            case '\t': fputs("\\t", stdout); break;
-            default:
-                if (*cursor < 0x20) printf("\\u%04x", *cursor);
-                else putchar(*cursor);
+            case '"': fputs("\\\"", stdout); cursor++; continue;
+            case '\\': fputs("\\\\", stdout); cursor++; continue;
+            case '\b': fputs("\\b", stdout); cursor++; continue;
+            case '\f': fputs("\\f", stdout); cursor++; continue;
+            case '\n': fputs("\\n", stdout); cursor++; continue;
+            case '\r': fputs("\\r", stdout); cursor++; continue;
+            case '\t': fputs("\\t", stdout); cursor++; continue;
+            default: break;
         }
-        cursor++;
+        length = utf8_sequence_length(cursor, &codepoint);
+        if (length == 0) {
+            fputs("\\ufffd", stdout);
+            cursor++;
+        } else if (codepoint < 0x20U || codepoint == 0x7fU ||
+                   (codepoint >= 0x80U && codepoint <= 0x9fU)) {
+            printf("\\u%04x", codepoint);
+            cursor += length;
+        } else {
+            fwrite(cursor, 1, length, stdout);
+            cursor += length;
+        }
     }
     putchar('"');
+}
+
+/* A field for a human reading a terminal.  Control characters - C0, DEL and
+ * C1 - and bytes that are not UTF-8 are shown as escapes, never sent raw, so
+ * an argument cannot move the cursor, clear the screen or fake another line
+ * of output.  The backslash is escaped too, so the rendering is unambiguous.
+ * The status structure itself keeps the original bytes. */
+static void
+print_display_text(const char *value) {
+    const unsigned char *cursor = (const unsigned char *)value;
+    while (*cursor) {
+        unsigned int codepoint;
+        size_t length = utf8_sequence_length(cursor, &codepoint);
+        if (length == 0) {
+            printf("\\x%02x", *cursor);
+            cursor++;
+            continue;
+        }
+        if (codepoint == '\\') {
+            fputs("\\\\", stdout);
+        } else if (codepoint == '\n') {
+            fputs("\\n", stdout);
+        } else if (codepoint == '\t') {
+            fputs("\\t", stdout);
+        } else if (codepoint == '\r') {
+            fputs("\\r", stdout);
+        } else if (codepoint < 0x20U || codepoint == 0x7fU) {
+            printf("\\x%02x", codepoint);
+        } else if (codepoint >= 0x80U && codepoint <= 0x9fU) {
+            printf("\\u%04x", codepoint);
+        } else {
+            fwrite(cursor, 1, length, stdout);
+        }
+        cursor += length;
+    }
 }
 
 static const char *
@@ -364,12 +449,13 @@ print_list_item(const kpb_status *status, void *opaque) {
         print_status_json(status);
     } else {
         printf(
-            "%s\t%s\tpid=%ld\t%s\n",
+            "%s\t%s\tpid=%ld\t",
             status->session_id,
             status->attached ? "attached" : "detached",
-            (long)status->child_pid,
-            status->command
+            (long)status->child_pid
         );
+        print_display_text(status->command);
+        putchar('\n');
         warn_transcript(status);
     }
     context->first = false;
