@@ -22,8 +22,8 @@ with tempfile.TemporaryDirectory(prefix="kbrec-compat.") as scratch:
 
     run("git", "-C", str(ROOT), "archive", PRE_RECORDED, "--output=" + str(scratch / "old.tar"))
     run("tar", "-xf", str(scratch / "old.tar"), "-C", str(old))
-    run("make", "-C", str(old), "--silent")
-    run("make", "-C", str(ROOT), "BUILD_DIR=" + str(scratch / "new-build"), "--silent")
+    run(os.environ.get("MAKE", "make"), "-C", str(old), "--silent")
+    run(os.environ.get("MAKE", "make"), "-C", str(ROOT), "BUILD_DIR=" + str(scratch / "new-build"), "--silent")
     binaries = {"old": str(old / "build/kitty-pty-broker"), "new": str(scratch / "new-build/kitty-pty-broker")}
     pids = []
     try:

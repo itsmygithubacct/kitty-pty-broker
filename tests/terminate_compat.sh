@@ -41,8 +41,8 @@ report() {
 echo "base revision: $base"
 git -C "$root" worktree add --detach "$old_tree" "$base" >/dev/null 2>&1 || {
     echo "could not create a worktree at $base" >&2; exit 2; }
-make -C "$root" BUILD_DIR="$work/new-build" --silent >/dev/null || { echo "current build failed" >&2; exit 2; }
-make -C "$old_tree" BUILD_DIR="$work/old-build" --silent >/dev/null || { echo "base build failed" >&2; exit 2; }
+"${MAKE:-make}" -C "$root" BUILD_DIR="$work/new-build" --silent >/dev/null || { echo "current build failed" >&2; exit 2; }
+"${MAKE:-make}" -C "$old_tree" BUILD_DIR="$work/old-build" --silent >/dev/null || { echo "base build failed" >&2; exit 2; }
 new_cli="$work/new-build/kitty-pty-broker"
 old_cli="$work/old-build/kitty-pty-broker"
 echo "new: $("$new_cli" version)"
