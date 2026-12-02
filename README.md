@@ -194,7 +194,12 @@ are restored to their conventional defaults. The persistent broker is not a
 child of the caller: `kpb_spawn` detaches it through an intermediate process
 that it reaps before returning, so an embedding application never collects a
 zombie per finished session. The reported broker PID is for `kill` and
-inspection only; callers must not `waitpid` on it.
+inspection only; callers must not `waitpid` on it. `kpb_spawn_attached`
+returns the session already attached read-write, connected before the command
+starts, so a command that exits immediately still delivers its output and exit
+status; `run` uses it. The broker keeps its own descriptors clear of 0-2, so a
+caller running with its standard descriptors closed still gets the true launch
+result.
 
 Runtime and session directories must be absolute, real directories owned by
 the current user. They are forced to mode `0700`; sockets and metadata are

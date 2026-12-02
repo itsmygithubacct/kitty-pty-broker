@@ -2232,7 +2232,8 @@ static bool
 server_owns_fd(const server_state *server, int ready_fd, int fd) {
     return fd <= STDERR_FILENO || fd == ready_fd || fd == server->listener_fd ||
         fd == server->pty_fd || fd == server->journal_fd ||
-        fd == server->transcript_fd || fd == server->reservation_fd;
+        fd == server->transcript_fd || fd == server->reservation_fd ||
+        fd == server->client_fd;
 }
 
 /* kpb_spawn() is a library boundary, so its caller may have arbitrary open
@@ -2273,21 +2274,41 @@ close_inherited_fds(server_state *server, int ready_fd) {
     }
 }
 
+/* A caller may run with descriptors 0-2 closed, and then the pipes and
+ * sockets kpb_spawn hands the broker can land there.  The broker points its
+ * standard streams at /dev/null, which would silently replace them - the
+ * readiness reply would go nowhere and report a launch failure for a command
+ * that is already running.  Move such a descriptor above stderr first. */
+static int
+move_above_stdio(int fd) {
+    int moved;
+    if (fd < 0 || fd > STDERR_FILENO) return fd;
+    moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (moved < 0) return fd;
+    close(fd);
+    return moved;
+}
+
 static int
 server_main(
     const kpb_spawn_options *options,
     const char *session_id,
     int ready_fd,
-    int reservation_fd
+    int reservation_fd,
+    int attached_fd
 ) {
     server_state server;
     server_ready ready;
     int null_fd;
     int exit_code = 255;
+    ready_fd = move_above_stdio(ready_fd);
+    reservation_fd = move_above_stdio(reservation_fd);
+    attached_fd = move_above_stdio(attached_fd);
     memset(&server, 0, sizeof server);
     server.listener_fd = server.pty_fd = server.journal_fd = server.client_fd = -1;
     server.transcript_fd = -1;
     server.reservation_fd = reservation_fd;
+    server.client_fd = attached_fd;
     {
         /* Before the first goto fail: memset leaves these at 0, and
          * cleanup_server would then close descriptor 0. */
@@ -2311,6 +2332,13 @@ server_main(
         server.journal_epoch = server.started_millis;
     }
     server.journal_epoch &= (UINT64_C(1) << 53) - 1U;
+    if (server.client_fd >= 0) {
+        /* The spawning caller's own connection, attached before the command
+         * exists: an ordinary v1 client from here on, so it cannot miss the
+         * first output or the exit status of a command that ends at once. */
+        if (set_nonblocking(server.client_fd) != 0) goto fail;
+        client_replay_begin(&server, 0);
+    }
     server.size.ws_row = options->rows ? options->rows : 24;
     server.size.ws_col = options->columns ? options->columns : 80;
     server.size.ws_xpixel = options->xpixel;
@@ -2393,6 +2421,7 @@ server_main(
         close(server.journal_fd);
         if (server.transcript_fd >= 0) close(server.transcript_fd);
         close(server.reservation_fd);
+        if (server.client_fd >= 0) close(server.client_fd);
         if (chdir(options->cwd) != 0) _exit(126);
         setenv("KITTY_PTY_BROKER", "1", 1);
         setenv("KITTY_PTY_BROKER_SESSION", session_id, 1);
@@ -2570,8 +2599,36 @@ lock_sessions_dir(const session_paths *paths) {
     return fd;
 }
 
+static kpb_result
+spawn_session(
+    const kpb_spawn_options *options,
+    kpb_status *status,
+    kpb_connection *connection
+);
+
 kpb_result
 kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
+    return spawn_session(options, status, NULL);
+}
+
+kpb_result
+kpb_spawn_attached(
+    const kpb_spawn_options *options,
+    kpb_status *status,
+    kpb_connection *connection
+) {
+    if (!connection) return KPB_ERR_INVALID;
+    memset(connection, 0, sizeof *connection);
+    connection->fd = -1;
+    return spawn_session(options, status, connection);
+}
+
+static kpb_result
+spawn_session(
+    const kpb_spawn_options *options,
+    kpb_status *status,
+    kpb_connection *connection
+) {
     session_paths paths;
     char generated[KPB_SESSION_ID_MAX + 1];
     const char *session_id;
@@ -2581,6 +2638,7 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
     kpb_result result;
     struct stat existing;
     int reservation_fd = -1;
+    int attach_pair[2] = {-1, -1};
     if (!options || !options->runtime_dir || !options->cwd ||
         !options->argv || !options->argv[0]) {
         return KPB_ERR_INVALID;
@@ -2646,9 +2704,19 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
         }
         close(lock_fd);
     }
+    if (connection &&
+        socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, attach_pair) != 0) {
+        rmdir(paths.session_dir);
+        close(reservation_fd);
+        return KPB_ERR_SYSTEM;
+    }
     if (pipe2(ready_pipe, O_CLOEXEC) != 0) {
         rmdir(paths.session_dir);
         close(reservation_fd);
+        if (connection) {
+            close(attach_pair[0]);
+            close(attach_pair[1]);
+        }
         return KPB_ERR_SYSTEM;
     }
     pid = fork();
@@ -2658,6 +2726,10 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
         close(ready_pipe[1]);
         rmdir(paths.session_dir);
         close(reservation_fd);
+        if (connection) {
+            close(attach_pair[0]);
+            close(attach_pair[1]);
+        }
         errno = saved;
         return KPB_ERR_SYSTEM;
     }
@@ -2670,6 +2742,7 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
          * readiness reply. */
         pid_t broker = fork();
         close(ready_pipe[0]);
+        if (attach_pair[0] >= 0) close(attach_pair[0]);
         if (broker < 0) {
             memset(&ready, 0, sizeof ready);
             ready.error_number = errno ? errno : EAGAIN;
@@ -2677,25 +2750,33 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
             _exit(255);
         }
         if (broker == 0) {
-            _exit(server_main(options, session_id, ready_pipe[1], reservation_fd));
+            _exit(server_main(
+                options, session_id, ready_pipe[1], reservation_fd, attach_pair[1]));
         }
         _exit(0);
     }
     close(ready_pipe[1]);
     close(reservation_fd);
+    if (attach_pair[1] >= 0) close(attach_pair[1]);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
         /* retry; ECHILD means the caller's own handler reaped it */
     }
     if (read_all_fd(ready_pipe[0], &ready, sizeof ready) < 0) {
         int saved = errno;
         close(ready_pipe[0]);
+        if (attach_pair[0] >= 0) close(attach_pair[0]);
         errno = saved;
         return KPB_ERR_CHILD;
     }
     close(ready_pipe[0]);
     if (ready.error_number) {
+        if (attach_pair[0] >= 0) close(attach_pair[0]);
         errno = ready.error_number;
         return KPB_ERR_CHILD;
+    }
+    if (connection) {
+        connection->fd = attach_pair[0];
+        copy_string(connection->session_id, sizeof connection->session_id, session_id);
     }
     if (status) {
         result = kpb_query_status(options->runtime_dir, session_id, status);

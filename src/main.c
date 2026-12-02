@@ -99,7 +99,8 @@ static int
 bridge(
     const char *runtime_dir,
     const char *session_id,
-    const kpb_attach_options *options
+    const kpb_attach_options *options,
+    kpb_connection *preattached
 ) {
     unsigned char buffer[KPB_IO_CHUNK];
     struct termios saved;
@@ -121,7 +122,10 @@ bridge(
 
     get_size(&size);
     memset(&attached, 0, sizeof attached);
-    if (options) {
+    if (preattached) {
+        connection = *preattached;
+        result = KPB_OK;
+    } else if (options) {
         kpb_attach_options request = *options;
         if (!observing) {
             request.rows = size.ws_row;
@@ -563,6 +567,7 @@ main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(command, "run") == 0) {
+        kpb_connection connection;
         kpb_spawn_options options;
         kpb_status status;
         struct winsize size;
@@ -634,7 +639,9 @@ main(int argc, char **argv) {
         options.columns = size.ws_col;
         options.xpixel = size.ws_xpixel;
         options.ypixel = size.ws_ypixel;
-        result = kpb_spawn(&options, &status);
+        /* Attached as part of the spawn, so a command that exits at once
+         * still delivers its output and exit status to this terminal. */
+        result = kpb_spawn_attached(&options, &status, &connection);
         if (result != KPB_OK) return report_result("start session", result);
         if (status.transcript_state == KPB_TRANSCRIPT_FAILED) {
             /* The pane runs regardless; say once, before the bridge takes the
@@ -643,7 +650,7 @@ main(int argc, char **argv) {
                 stderr, "kitty-pty-broker: transcript %s: %s; continuing without it\n",
                 options.transcript_path, transcript_error_text(status.transcript_error));
         }
-        return bridge(runtime_dir, id, NULL);
+        return bridge(runtime_dir, id, NULL, &connection);
     }
     if (strcmp(command, "observe") == 0) {
         kpb_attach_options options;
@@ -670,7 +677,7 @@ main(int argc, char **argv) {
                 usage(stderr);
                 return 2;
             }
-            return bridge(runtime_dir, session_id, &options);
+            return bridge(runtime_dir, session_id, &options, NULL);
         }
     }
     if (strcmp(command, "attach") == 0) {
@@ -682,7 +689,7 @@ main(int argc, char **argv) {
         session_id = argv[index++];
         /* Plain `attach ID` still emits a version-1 attach, so the shipped
          * path is unchanged and works against any broker. */
-        if (index == argc) return bridge(runtime_dir, session_id, NULL);
+        if (index == argc) return bridge(runtime_dir, session_id, NULL, NULL);
         {
             kpb_attach_options options;
             kpb_attach_options_init(&options);
@@ -695,7 +702,7 @@ main(int argc, char **argv) {
                 return 2;
             }
             options.resume = 1;
-            return bridge(runtime_dir, session_id, &options);
+            return bridge(runtime_dir, session_id, &options, NULL);
         }
     }
     if (strcmp(command, "tui") == 0) {
@@ -709,7 +716,7 @@ main(int argc, char **argv) {
         if (tui_result == KPB_TUI_ATTACH) {
             resize_pending = 0;
             stop_pending = 0;
-            return bridge(runtime_dir, session_id, NULL);
+            return bridge(runtime_dir, session_id, NULL, NULL);
         }
         return tui_result == KPB_TUI_QUIT ? 0 : 1;
     }

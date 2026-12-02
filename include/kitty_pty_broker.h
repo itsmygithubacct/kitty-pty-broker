@@ -197,6 +197,17 @@ kpb_result kpb_prepare_runtime(const char *runtime_dir);
  * and leaves no zombie behind.  status->broker_pid identifies it for kill()
  * and inspection only; callers must not waitpid() on it. */
 kpb_result kpb_spawn(const kpb_spawn_options *options, kpb_status *status);
+
+/* kpb_spawn, returning the session already attached read-write as a
+ * version-1 connection on success.  The connection exists before the command
+ * starts, so even a command that exits immediately delivers its output and
+ * exit status to it - which a separate kpb_attach after kpb_spawn can miss.
+ * Release it with kpb_detach as usual. */
+kpb_result kpb_spawn_attached(
+    const kpb_spawn_options *options,
+    kpb_status *status,
+    kpb_connection *connection
+);
 kpb_result kpb_attach(
     const char *runtime_dir,
     const char *session_id,

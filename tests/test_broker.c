@@ -3270,6 +3270,92 @@ test_list_skips_unresponsive_session(void) {
     terminate_and_reap("responsive");
 }
 
+/* A command that ends at once must still reach the spawning caller: output
+ * and exit status, every time, through the connection made with the spawn. */
+static void
+test_spawn_attached_sees_immediate_exit(void) {
+    char *missing[] = {"/nonexistent/kpb-command", NULL};
+    char *fast[] = {"/bin/sh", "-c", "printf FAST; exit 7", NULL};
+    char *const *commands[] = {missing, fast};
+    static const int expected[] = {127, 7};
+    unsigned char buffer[KPB_IO_CHUNK];
+    unsigned char output[4096];
+    size_t which;
+    int round;
+
+    for (round = 0; round < 10; round++) {
+        for (which = 0; which < 2; which++) {
+            kpb_spawn_options options;
+            kpb_connection connection;
+            kpb_status status;
+            size_t used = 0;
+            int exit_status = -1;
+            kpb_spawn_options_init(&options);
+            options.runtime_dir = runtime_dir;
+            options.session_id = "immediate";
+            options.cwd = "/tmp";
+            options.argv = commands[which];
+            CHECK(kpb_spawn_attached(&options, &status, &connection) == KPB_OK);
+            while (exit_status < 0) {
+                kpb_event event;
+                wait_readable(connection.fd);
+                CHECK(receive_event(&connection, buffer, sizeof buffer, &event) == KPB_OK);
+                if (event.type == KPB_EVENT_OUTPUT) {
+                    CHECK(used + event.size <= sizeof output);
+                    memcpy(output + used, buffer, event.size);
+                    used += event.size;
+                } else if (event.type == KPB_EVENT_EXIT) {
+                    exit_status = event.exit_status;
+                } else {
+                    CHECK(event.type == KPB_EVENT_REPLAY_DONE);
+                }
+            }
+            CHECK(WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == expected[which]);
+            if (which == 1) CHECK(memmem(output, used, "FAST", 4) != NULL);
+            kpb_detach(&connection);
+            wait_for_session_end("immediate");
+        }
+    }
+}
+
+/* A daemon that runs with descriptors 0-2 closed must get the true launch
+ * result: the command starts once and kpb_spawn says so. */
+static void
+test_spawn_with_closed_standard_descriptors(void) {
+    char marker[KPB_PATH_MAX];
+    char script[KPB_PATH_MAX + 64];
+    char *command[] = {"/bin/sh", "-c", script, NULL};
+    struct stat probe;
+    pid_t child;
+    int child_status;
+    int attempt;
+
+    CHECK(snprintf(marker, sizeof marker, "%s/closed-stdio.marker", runtime_dir) <
+          (int)sizeof marker);
+    CHECK(snprintf(script, sizeof script, "echo ran >> '%s'", marker) < (int)sizeof script);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        kpb_spawn_options options;
+        close(STDIN_FILENO);
+        close(STDOUT_FILENO);
+        close(STDERR_FILENO);
+        kpb_spawn_options_init(&options);
+        options.runtime_dir = runtime_dir;
+        options.session_id = "closedstdio";
+        options.cwd = "/tmp";
+        options.argv = command;
+        _exit(kpb_spawn(&options, NULL) == KPB_OK ? 0 : 1);
+    }
+    CHECK(waitpid(child, &child_status, 0) == child);
+    CHECK(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+    for (attempt = 0; attempt < 300 && stat(marker, &probe) != 0; attempt++) usleep(10000);
+    CHECK(stat(marker, &probe) == 0);
+    CHECK(probe.st_size == 4);
+    wait_for_session_end("closedstdio");
+    CHECK(unlink(marker) == 0);
+}
+
 static void
 test_transcript_absent_by_default(void) {
     char *command[] = {"/bin/sh", "-c", "printf 'no-transcript\\n'", NULL};
@@ -3335,6 +3421,8 @@ main(int argc, char **argv) {
     CHECK(kpb_prepare_runtime(runtime_dir) == KPB_OK);
     RUN(test_finished_brokers_leave_no_zombies);
     RUN(test_spawn_detach_replay_and_exit);
+    RUN(test_spawn_attached_sees_immediate_exit);
+    RUN(test_spawn_with_closed_standard_descriptors);
     RUN(test_transcript_elides_graphics);
     RUN(test_transcript_keeps_graphics_when_asked);
     RUN(test_transcript_scanner_boundaries_and_dense_markers);

@@ -164,4 +164,28 @@ if [ "$elapsed" -ge 4 ]; then
     exit 1
 fi
 
+# A command that cannot start exits at once; run must report its status
+# (127) every time, not lose the race with the broker's cleanup.  Standard
+# input is held open with no data, as an interactive terminal would be.
+mkfifo "$work/stdin"
+exec 3<>"$work/stdin"
+round=0
+while [ "$round" -lt 12 ]; do
+    "$cli" --runtime-dir "$work/rt" run --id fast -- /nonexistent/kpb-command \
+        <&3 >/dev/null 2>&1
+    status=$?
+    if [ "$status" -ne 127 ]; then
+        printf 'run of a missing command exited %s on round %s\n' "$status" "$round" >&2
+        exit 1
+    fi
+    attempt=0
+    while "$cli" --runtime-dir "$work/rt" status fast >/dev/null 2>&1; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -gt 100 ] && break
+        sleep 0.05
+    done
+    round=$((round + 1))
+done
+exec 3<&-
+
 printf 'kitty-pty-broker CLI runtime tests passed\n'
