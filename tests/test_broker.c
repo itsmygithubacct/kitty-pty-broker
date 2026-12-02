@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <termios.h>
 #include <sys/wait.h>
@@ -1161,27 +1162,69 @@ raw_connect(const char *session_id) {
     return fd;
 }
 
-static void
-raw_write(int fd, const void *data, size_t size) {
-    const unsigned char *cursor = data;
-    size_t written = 0;
-    while (written < size) {
-        ssize_t count = write(fd, cursor + written, size - written);
-        if (count < 0 && errno == EINTR) continue;
-        CHECK(count > 0);
-        written += (size_t)count;
+/* Socket writes go through send(MSG_NOSIGNAL): a broker is allowed to close
+ * a connection it refuses, and a test that dies on SIGPIPE reports nothing
+ * about which check it was making.  Other descriptors fall back to write. */
+static bool
+raw_try_writev(int fd, struct iovec *parts, int count) {
+    while (count > 0) {
+        struct msghdr message;
+        ssize_t sent;
+        memset(&message, 0, sizeof message);
+        message.msg_iov = parts;
+        message.msg_iovlen = (size_t)count;
+        sent = sendmsg(fd, &message, MSG_NOSIGNAL);
+        if (sent < 0 && errno == ENOTSOCK) sent = writev(fd, parts, count);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return false;
+        while (count > 0 && (size_t)sent >= parts->iov_len) {
+            sent -= (ssize_t)parts->iov_len;
+            parts++;
+            count--;
+        }
+        if (count > 0) {
+            parts->iov_base = (unsigned char *)parts->iov_base + sent;
+            parts->iov_len -= (size_t)sent;
+        }
     }
+    return true;
 }
 
 static void
-raw_send_frame(int fd, uint16_t type, const void *payload, uint32_t size) {
+raw_write(int fd, const void *data, size_t size) {
+    struct iovec part = {.iov_base = (void *)data, .iov_len = size};
+    CHECK(raw_try_writev(fd, &part, 1));
+}
+
+/* The whole frame in one operation where the socket buffer allows, so a peer
+ * that refuses on the header cannot close between header and payload. */
+static bool
+raw_try_send_frame(int fd, uint16_t type, const void *payload, uint32_t size) {
     kpb_frame_header header;
+    struct iovec parts[2];
     header.magic = htonl(KPB_PROTOCOL_MAGIC);
     header.version = htons(KPB_PROTOCOL_VERSION);
     header.type = htons(type);
     header.payload_size = htonl(size);
-    raw_write(fd, &header, sizeof header);
-    if (size) raw_write(fd, payload, size);
+    parts[0].iov_base = &header;
+    parts[0].iov_len = sizeof header;
+    parts[1].iov_base = (void *)payload;
+    parts[1].iov_len = size;
+    return raw_try_writev(fd, parts, size ? 2 : 1);
+}
+
+static void
+raw_send_frame(int fd, uint16_t type, const void *payload, uint32_t size) {
+    CHECK(raw_try_send_frame(fd, type, payload, size));
+}
+
+/* For a frame the broker is expected to refuse: it may legitimately close
+ * the connection before every byte is accepted. */
+static void
+raw_send_refused_frame(int fd, uint16_t type, const void *payload, uint32_t size) {
+    if (!raw_try_send_frame(fd, type, payload, size)) {
+        CHECK(errno == EPIPE || errno == ECONNRESET);
+    }
 }
 
 static bool
@@ -1195,6 +1238,20 @@ raw_read_exactly(int fd, void *data, size_t size) {
         got += (size_t)count;
     }
     return true;
+}
+
+/* A refused frame whose peer has already gone must fail the write, not kill
+ * the test process with SIGPIPE before any check can report. */
+static void
+test_refused_frame_to_closed_peer_is_survivable(void) {
+    int sockets[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    CHECK(close(sockets[1]) == 0);
+    raw_send_refused_frame(sockets[0], KPB_FRAME_INPUT, "late\n", 5);
+    errno = 0;
+    CHECK(!raw_try_send_frame(sockets[0], KPB_FRAME_INPUT, "late\n", 5));
+    CHECK(errno == EPIPE);
+    CHECK(close(sockets[0]) == 0);
 }
 
 /* A peer that stops mid-frame must not stop the broker.
@@ -1531,7 +1588,7 @@ test_observer_input_refused(void) {
     (void)read_until_replay_done(&watcher, refusal, sizeof refusal);
 
     /* Hand-built so the library cannot refuse it on our behalf. */
-    raw_send_frame(watcher.fd, KPB_FRAME_INPUT, "OBS_INJECT\n", 11);
+    raw_send_refused_frame(watcher.fd, KPB_FRAME_INPUT, "OBS_INJECT\n", 11);
     wait_readable(watcher.fd);
     CHECK(kpb_receive(&watcher, refusal, sizeof refusal, &event) == KPB_OK);
     CHECK(event.type == KPB_EVENT_ERROR);
@@ -1594,7 +1651,7 @@ test_observer_resize_refused(void) {
     wire.columns = htons(9);
     wire.xpixel = 0;
     wire.ypixel = 0;
-    raw_send_frame(watcher.fd, KPB_FRAME_RESIZE, &wire, sizeof wire);
+    raw_send_refused_frame(watcher.fd, KPB_FRAME_RESIZE, &wire, sizeof wire);
     wait_readable(watcher.fd);
     CHECK(kpb_receive(&watcher, refusal, sizeof refusal, &event) == KPB_OK);
     CHECK(event.type == KPB_EVENT_ERROR);
@@ -2328,11 +2385,17 @@ test_observer_replay_truncation_is_flagged(void) {
     size_t x_count = 0;
     size_t replayed = 0;
     bool first_payload = true;
+    static const char done_marker[] = "WRITER_DONE";
+    size_t done_matched = 0;
+    bool done_seen = false;
 
     /* An unbounded journal, so the only trimming is the observer's. */
     spawn_session("truncate", command, 0);
     CHECK(kpb_attach(runtime_dir, "truncate", 30, 100, 0, 0, &client) == KPB_OK);
-    while (x_count < WRITER_CHILD_BYTES) {
+    /* The writer prints WRITER_DONE after its last 'x'; only once that has
+     * arrived is the child blocked on read and the journal finished growing.
+     * Sampling status after the last 'x' alone raced the trailer. */
+    while (x_count < WRITER_CHILD_BYTES || !done_seen) {
         kpb_event event;
         size_t index;
         wait_readable(client.fd);
@@ -2340,6 +2403,11 @@ test_observer_replay_truncation_is_flagged(void) {
         if (event.type != KPB_EVENT_OUTPUT) continue;
         for (index = 0; index < event.size; index++) {
             if (buffer[index] == 'x') x_count++;
+            if (buffer[index] == done_marker[done_matched]) {
+                if (done_marker[++done_matched] == '\0') done_seen = true;
+            } else {
+                done_matched = buffer[index] == done_marker[0] ? 1 : 0;
+            }
         }
     }
     /* The child is now blocked on read, so the journal has stopped growing. */
@@ -2408,6 +2476,7 @@ test_dead_session_directory_is_reaped(void) {
     kpb_spawn_options options;
     kpb_status status;
     struct stat probe;
+    int attempt;
 
     kpb_spawn_options_init(&options);
     options.runtime_dir = runtime_dir;
@@ -2437,7 +2506,15 @@ test_dead_session_directory_is_reaped(void) {
     CHECK(waitpid(status.broker_pid, NULL, 0) == status.broker_pid);
     (void)kill(status.child_pid, SIGKILL);
     CHECK(lstat(session_dir, &probe) == 0);
-    CHECK(kpb_list(runtime_dir, ignore_session, NULL) == KPB_OK);
+    /* SIGKILL is asynchronous: until the killed processes have released the
+     * socket, a status probe can see the connection reset rather than
+     * refused, and that walk rightly leaves the directory alone.  A later
+     * walk must reap it. */
+    for (attempt = 0; attempt < 300; attempt++) {
+        CHECK(kpb_list(runtime_dir, ignore_session, NULL) == KPB_OK);
+        if (lstat(session_dir, &probe) != 0) break;
+        usleep(10000);
+    }
     CHECK(lstat(session_dir, &probe) != 0 && errno == ENOENT);
 }
 
@@ -2527,6 +2604,24 @@ test_transcript_absent_by_default(void) {
     wait_for_session_end("notranscript");
 }
 
+/* A failed CHECK exits with sessions still running; terminate whatever the
+ * run left behind so a failure does not also leak fixtures. */
+static pid_t cleanup_owner;
+static bool suite_passed;
+
+static int
+terminate_leftover(const kpb_status *status, void *data) {
+    (void)data;
+    (void)kpb_terminate(runtime_dir, status->session_id);
+    return 0;
+}
+
+static void
+cleanup_after_failure(void) {
+    if (suite_passed || getpid() != cleanup_owner) return;
+    (void)kpb_list(runtime_dir, terminate_leftover, NULL);
+}
+
 int
 main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--reader-child") == 0) {
@@ -2548,7 +2643,10 @@ main(int argc, char **argv) {
     test_program = test_program_path;
     CHECK(mkdtemp(runtime_dir) != NULL);
     CHECK(chmod(runtime_dir, 0700) == 0);
+    cleanup_owner = getpid();
+    CHECK(atexit(cleanup_after_failure) == 0);
     RUN(test_ids);
+    RUN(test_refused_frame_to_closed_peer_is_survivable);
     CHECK(kpb_prepare_runtime(runtime_dir) == KPB_OK);
     RUN(test_spawn_detach_replay_and_exit);
     RUN(test_transcript_elides_graphics);
@@ -2593,6 +2691,7 @@ main(int argc, char **argv) {
         CHECK(rmdir(sessions) == 0);
         CHECK(rmdir(runtime_dir) == 0);
     }
+    suite_passed = true;
     puts("all kitty-pty-broker tests passed");
     return 0;
 }

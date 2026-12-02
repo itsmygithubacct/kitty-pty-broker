@@ -66,6 +66,7 @@ TEST_ENVIRONMENT ?=
 test: $(TEST) $(CLI)
 	$(TEST_ENVIRONMENT) "$(TEST)"
 	sh tests/test_cli.sh "$(CLI)"
+	sh tests/test_sanitizer_check.sh
 
 benchmark: $(BENCHMARK)
 	"$(BENCHMARK)"
@@ -91,15 +92,7 @@ sanitize:
 		LDFLAGS="-fsanitize=address,undefined" \
 		TEST_ENVIRONMENT="ASAN_OPTIONS=log_path=$(SANITIZE_BUILD_DIR)/asan UBSAN_OPTIONS=log_path=$(SANITIZE_BUILD_DIR)/ubsan:halt_on_error=1:print_stacktrace=1" \
 		test
-	@if ls $(SANITIZE_BUILD_DIR)/asan.* $(SANITIZE_BUILD_DIR)/ubsan.* >/dev/null 2>&1; then \
-		echo "sanitizer reports were produced:" >&2; \
-		for report in $(SANITIZE_BUILD_DIR)/asan.* $(SANITIZE_BUILD_DIR)/ubsan.*; do \
-			[ -e "$$report" ] || continue; \
-			echo "--- $$report" >&2; cat "$$report" >&2; \
-		done; \
-		exit 1; \
-	fi
-	@echo "no sanitizer reports"
+	@sh tests/check_sanitizer_reports.sh "$(SANITIZE_BUILD_DIR)"
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/include" "$(DESTDIR)$(PREFIX)/lib" "$(DESTDIR)$(PREFIX)/bin"
