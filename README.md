@@ -69,6 +69,11 @@ first; use the arrow keys or `j`/`k` to select one, Enter to attach, `x` to
 request termination (with confirmation), `r` to refresh, and `q` to quit. The
 interface uses only ANSI terminal controls and adds no runtime dependency.
 
+`status`, `list` and the TUI probe each session with a bounded exchange
+(connect, request and reply within two seconds), so a broker that is stopped or
+stuck in I/O is reported as not answering — or left out of a listing — instead
+of holding up every other session.
+
 `observe` attaches read-only. It renders the pane but forwards nothing: keys
 are consumed locally and `Ctrl-]` leaves. `SIGWINCH` is ignored, so watching a
 pane cannot resize it. Any number of observers may watch a pane that is already

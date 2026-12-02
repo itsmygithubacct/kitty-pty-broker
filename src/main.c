@@ -250,6 +250,13 @@ bridge(
                 break;
             }
         }
+        /* A hangup with nothing readable is end of input: a pipe whose
+         * writer is gone reports POLLHUP alone, forever, and waiting on it
+         * again would spin.  Readable data is still consumed first. */
+        if ((descriptors[1].revents & (POLLHUP | POLLERR | POLLNVAL)) &&
+            !(descriptors[1].revents & POLLIN)) {
+            break;
+        }
         if (descriptors[1].revents & POLLIN) {
             ssize_t received = read(STDIN_FILENO, buffer, sizeof buffer);
             if (observing) {

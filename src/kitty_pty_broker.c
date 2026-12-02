@@ -107,6 +107,13 @@ _Static_assert(
  * without handing the client the power to stop the broker's control plane.
  * The headroom above the mark absorbs the chunks already in flight. */
 #define KPB_CLIENT_QUEUE_LIMIT (4U * 1024U * 1024U)
+
+/* How long one status probe may take before the session is reported as not
+ * answering (KPB_ERR_SYSTEM with ETIMEDOUT) and a listing moves on. */
+#define KPB_STATUS_TIMEOUT_MILLIS 2000L
+
+/* How often a hung-up PTY master is looked at again while the child lives. */
+#define KPB_PTY_HANGUP_RECHECK_MILLIS 1000U
 #define KPB_CLIENT_QUEUE_HIGH_WATER (2U * 1024U * 1024U)
 _Static_assert(
     KPB_CLIENT_QUEUE_HIGH_WATER + KPB_IO_CHUNK + sizeof(kpb_frame_header) <
@@ -459,14 +466,23 @@ receive_frame(
 
 static bool peer_is_owner(int fd);
 
+/* `nonblocking` is for probes that must not wait on a broker that is not
+ * accepting: a Unix stream connect otherwise blocks while the listener's
+ * backlog is full, and the descriptor stays non-blocking for the bounded
+ * exchange that follows. */
 static kpb_result
-connect_session(const char *runtime_dir, const char *session_id, int *fd_out) {
+connect_session_with(
+    const char *runtime_dir,
+    const char *session_id,
+    int *fd_out,
+    bool nonblocking
+) {
     session_paths paths;
     struct sockaddr_un address;
     int fd;
     kpb_result result = build_paths(runtime_dir, session_id, &paths);
     if (result != KPB_OK) return result;
-    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | (nonblocking ? SOCK_NONBLOCK : 0), 0);
     if (fd < 0) return KPB_ERR_SYSTEM;
     memset(&address, 0, sizeof address);
     address.sun_family = AF_UNIX;
@@ -475,6 +491,7 @@ connect_session(const char *runtime_dir, const char *session_id, int *fd_out) {
         int saved = errno;
         close(fd);
         errno = saved;
+        if (saved == EAGAIN) return KPB_ERR_BUSY;
         return saved == ENOENT || saved == ECONNREFUSED ? KPB_ERR_NOT_FOUND : KPB_ERR_SYSTEM;
     }
     /* The server validates clients; the client must validate the server too.
@@ -486,6 +503,11 @@ connect_session(const char *runtime_dir, const char *session_id, int *fd_out) {
     }
     *fd_out = fd;
     return KPB_OK;
+}
+
+static kpb_result
+connect_session(const char *runtime_dir, const char *session_id, int *fd_out) {
+    return connect_session_with(runtime_dir, session_id, fd_out, false);
 }
 
 static void
@@ -1981,6 +2003,12 @@ server_loop(server_state *server) {
     unsigned char buffer[KPB_IO_CHUNK];
     int child_status = 0;
     bool child_exited = false;
+    /* Set when the master reported a hangup with nothing left to read: every
+     * slave descriptor is closed while the child still runs (a job that
+     * detached from its terminal).  A hung-up master polls readable forever,
+     * so it is left out of the wait and looked at again once per
+     * KPB_PTY_HANGUP_RECHECK_MILLIS in case something reopens the slave. */
+    uint64_t pty_recheck_at = 0;
     while (!child_exited) {
         struct pollfd descriptors[3 + KPB_OBSERVER_MAX];
         struct timespec timeout;
@@ -2016,6 +2044,9 @@ server_loop(server_state *server) {
                  ? 0 : POLLIN) |
             (server->input_size ? POLLOUT : 0));
         descriptors[1].revents = 0;
+        if (pty_recheck_at && monotonic_millis() < pty_recheck_at) {
+            descriptors[1].fd = -1;
+        }
         descriptors[2].fd = server->client_fd;
         descriptors[2].events = server->client_fd >= 0
             ? (short)(POLLIN |
@@ -2036,14 +2067,20 @@ server_loop(server_state *server) {
             timeout.tv_sec = 0;
             timeout.tv_nsec = 0;
             timeout_pointer = &timeout;
-        } else if (server->terminate_requested &&
-                   server->terminate_deadline != UINT64_MAX) {
+        } else {
             uint64_t now = monotonic_millis();
-            uint64_t remaining = server->terminate_deadline > now
-                ? server->terminate_deadline - now : 0;
-            timeout.tv_sec = (time_t)(remaining / 1000U);
-            timeout.tv_nsec = (long)(remaining % 1000U) * 1000000L;
-            timeout_pointer = &timeout;
+            uint64_t wake = UINT64_MAX;
+            if (server->terminate_requested &&
+                server->terminate_deadline != UINT64_MAX) {
+                wake = server->terminate_deadline;
+            }
+            if (descriptors[1].fd < 0 && pty_recheck_at < wake) wake = pty_recheck_at;
+            if (wake != UINT64_MAX) {
+                uint64_t remaining = wake > now ? wake - now : 0;
+                timeout.tv_sec = (time_t)(remaining / 1000U);
+                timeout.tv_nsec = (long)(remaining % 1000U) * 1000000L;
+                timeout_pointer = &timeout;
+            }
         }
         sigemptyset(&wait_mask);
         result = ppoll(
@@ -2080,6 +2117,7 @@ server_loop(server_state *server) {
             if (revents & POLLIN) handle_observer_frame(server, slot);
             else if (revents & (POLLHUP | POLLERR)) observer_close(server, slot);
         }
+        if (descriptors[1].fd >= 0) pty_recheck_at = 0;
         if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             size_t used = 0;
             while (used < sizeof buffer) {
@@ -2093,6 +2131,9 @@ server_loop(server_state *server) {
                 break;
             }
             if (used && forward_pty_output(server, buffer, used) != 0) return -1;
+            if (!used && (descriptors[1].revents & (POLLHUP | POLLERR))) {
+                pty_recheck_at = monotonic_millis() + KPB_PTY_HANGUP_RECHECK_MILLIS;
+            }
         }
         if (descriptors[1].revents & POLLOUT) {
             if (flush_input(server) != 0) return -1;
@@ -2966,12 +3007,20 @@ query_status_once(
 ) {
     uint16_t type;
     int fd;
-    kpb_result result = connect_session(runtime_dir, session_id, &fd);
+    struct timespec deadline;
+    kpb_result result;
+    /* Bounded end to end - connect, request and reply - so one broker that is
+     * stopped, swapped out or stuck in I/O cannot hold up a whole listing or
+     * the TUI that refreshes from it.  A healthy broker answers in well under
+     * a millisecond; the budget is for a loaded machine. */
+    deadline_in(&deadline, KPB_STATUS_TIMEOUT_MILLIS);
+    result = connect_session_with(runtime_dir, session_id, &fd, true);
     if (result != KPB_OK) return result;
     result = send_frame(
         fd, KPB_FRAME_STATUS, request, request ? (uint32_t)sizeof *request : 0U);
     if (result == KPB_OK) {
-        result = receive_frame(fd, &type, wire, sizeof *wire, payload_size);
+        result = receive_frame_bounded(
+            fd, &type, wire, sizeof *wire, payload_size, &deadline);
         if (result == KPB_OK && type != KPB_FRAME_STATUS_REPLY) {
             result = KPB_ERR_PROTOCOL;
         }

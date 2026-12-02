@@ -21,6 +21,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <termios.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -3157,6 +3158,118 @@ test_reaping_stays_inside_private_directories(void) {
     CHECK(rmdir(outside) == 0);
 }
 
+/* utime + stime of a process, in clock ticks. */
+static unsigned long long
+process_cpu_ticks(pid_t pid) {
+    char path[64];
+    char data[1024];
+    const char *field;
+    unsigned long long user = 0;
+    unsigned long long system = 0;
+    FILE *stream;
+    size_t size;
+    int index;
+    CHECK(snprintf(path, sizeof path, "/proc/%ld/stat", (long)pid) < (int)sizeof path);
+    stream = fopen(path, "r");
+    CHECK(stream != NULL);
+    size = fread(data, 1, sizeof data - 1, stream);
+    fclose(stream);
+    data[size] = '\0';
+    /* Fields after the parenthesised command name: state is field 3,
+     * utime 14 and stime 15. */
+    field = strrchr(data, ')');
+    CHECK(field != NULL);
+    field += 2;
+    for (index = 3; index < 14; index++) {
+        field = strchr(field, ' ');
+        CHECK(field != NULL);
+        field++;
+    }
+    CHECK(sscanf(field, "%llu %llu", &user, &system) == 2);
+    return user + system;
+}
+
+/* A command that closes every descriptor on its terminal but keeps running
+ * leaves the master permanently hung up.  The broker must not spin on it. */
+static void
+test_hung_up_pty_does_not_spin(void) {
+    char *command[] = {
+        "/bin/sh", "-c", "exec </dev/null >/dev/null 2>/dev/null; exec sleep 3", NULL};
+    kpb_spawn_options options;
+    kpb_status status;
+    unsigned long long before;
+    unsigned long long after;
+
+    kpb_spawn_options_init(&options);
+    options.runtime_dir = runtime_dir;
+    options.session_id = "hungup";
+    options.cwd = "/tmp";
+    options.argv = command;
+    CHECK(kpb_spawn(&options, &status) == KPB_OK);
+    usleep(300000);
+    before = process_cpu_ticks(status.broker_pid);
+    usleep(1000000);
+    after = process_cpu_ticks(status.broker_pid);
+    CHECK(after - before <= (unsigned long long)sysconf(_SC_CLK_TCK) / 10U);
+    /* Still alive and still answering, and it ends when the child does. */
+    CHECK(kpb_query_status(runtime_dir, "hungup", &status) == KPB_OK);
+    wait_for_session_end("hungup");
+}
+
+static int
+count_listed(const kpb_status *status, void *data) {
+    (void)status;
+    (*(int *)data)++;
+    return 0;
+}
+
+/* One session whose socket accepts connections but never answers must not
+ * hold up a listing of the others. */
+static void
+test_list_skips_unresponsive_session(void) {
+    char stuck_dir[KPB_PATH_MAX];
+    char socket_path[KPB_PATH_MAX];
+    struct sockaddr_un address;
+    struct timespec started;
+    struct timespec finished;
+    kpb_status status;
+    int listener;
+    int listed = 0;
+    long elapsed;
+
+    spawn_echo_session("responsive", 0);
+    CHECK(snprintf(stuck_dir, sizeof stuck_dir, "%s/sessions/stuck", runtime_dir) <
+          (int)sizeof stuck_dir);
+    CHECK(snprintf(socket_path, sizeof socket_path, "%s/control.sock", stuck_dir) <
+          (int)sizeof socket_path);
+    CHECK(mkdir(stuck_dir, 0700) == 0);
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(listener >= 0);
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, socket_path, strlen(socket_path));
+    CHECK(bind(listener, (struct sockaddr *)&address, sizeof address) == 0);
+    CHECK(listen(listener, 4) == 0);
+
+    /* The suspended broker this stands in for would hang the old walk for
+     * good; the alarm turns that into a failure instead of a stuck suite. */
+    alarm(30);
+    clock_gettime(CLOCK_MONOTONIC, &started);
+    CHECK(kpb_list(runtime_dir, count_listed, &listed) == KPB_OK);
+    clock_gettime(CLOCK_MONOTONIC, &finished);
+    alarm(0);
+    elapsed = (long)(finished.tv_sec - started.tv_sec) * 1000L +
+              (finished.tv_nsec - started.tv_nsec) / 1000000L;
+    CHECK(listed == 1);
+    CHECK(elapsed < 10000);
+    CHECK(kpb_query_status(runtime_dir, "stuck", &status) != KPB_OK);
+
+    CHECK(close(listener) == 0);
+    CHECK(unlink(socket_path) == 0);
+    CHECK(rmdir(stuck_dir) == 0);
+    terminate_and_reap("responsive");
+}
+
 static void
 test_transcript_absent_by_default(void) {
     char *command[] = {"/bin/sh", "-c", "printf 'no-transcript\\n'", NULL};
@@ -3262,6 +3375,8 @@ main(int argc, char **argv) {
     RUN(test_a_write_stalled_client_does_not_stop_the_broker);
     RUN(test_slow_reader_keeps_replay_tail_and_exit);
     RUN(test_terminate);
+    RUN(test_hung_up_pty_does_not_spin);
+    RUN(test_list_skips_unresponsive_session);
     RUN(test_dead_session_directory_is_reaped);
     RUN(test_reaping_never_removes_a_live_session);
     RUN(test_interrupted_reservation_is_reclaimed);

@@ -152,4 +152,16 @@ if [ "$resumed" != HELLO ]; then
     exit 1
 fi
 
+# An input pipe whose writer has gone is end of input: attach must leave, not
+# spin on the hangup until the pane exits.
+"$cli" --runtime-dir "$work/rt" run --id hup -- sleep 6 </dev/null >/dev/null 2>&1
+started=$(date +%s)
+: | "$cli" --runtime-dir "$work/rt" attach hup >/dev/null 2>&1
+elapsed=$(($(date +%s) - started))
+"$cli" --runtime-dir "$work/rt" kill hup >/dev/null 2>&1
+if [ "$elapsed" -ge 4 ]; then
+    printf 'attach waited %ss on a hung-up stdin\n' "$elapsed" >&2
+    exit 1
+fi
+
 printf 'kitty-pty-broker CLI runtime tests passed\n'
