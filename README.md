@@ -166,7 +166,11 @@ The public API is in `include/kitty_pty_broker.h`. It supports:
 `FD_CLOEXEC` handling, as a direct spawn would, but the persistent broker
 closes its own copies after the PTY child is created. The command starts with
 an empty signal mask, and dispositions the broker changes for its own lifecycle
-are restored to their conventional defaults.
+are restored to their conventional defaults. The persistent broker is not a
+child of the caller: `kpb_spawn` detaches it through an intermediate process
+that it reaps before returning, so an embedding application never collects a
+zombie per finished session. The reported broker PID is for `kill` and
+inspection only; callers must not `waitpid` on it.
 
 Runtime and session directories must be absolute, real directories owned by
 the current user. They are forced to mode `0700`; sockets and metadata are

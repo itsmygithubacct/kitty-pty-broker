@@ -157,7 +157,12 @@ kpb_result kpb_prepare_runtime(const char *runtime_dir);
 /* Caller descriptors that survive normal FD_CLOEXEC handling remain available
  * to the spawned command, while the persistent broker closes its copies.  The
  * command starts with an empty signal mask; dispositions changed by the broker
- * for its own lifecycle are restored to their conventional defaults. */
+ * for its own lifecycle are restored to their conventional defaults.
+ *
+ * The persistent broker is detached through an intermediate process that
+ * kpb_spawn reaps before returning, so the broker is never the caller's child
+ * and leaves no zombie behind.  status->broker_pid identifies it for kill()
+ * and inspection only; callers must not waitpid() on it. */
 kpb_result kpb_spawn(const kpb_spawn_options *options, kpb_status *status);
 kpb_result kpb_attach(
     const char *runtime_dir,

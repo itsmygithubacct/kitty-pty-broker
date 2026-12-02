@@ -164,8 +164,7 @@ run_sample(
     uint64_t started;
     uint64_t finished = 0;
     int child_status = -1;
-    int broker_status;
-    pid_t waited;
+    int waited;
 
     require(
         snprintf(byte_text, sizeof byte_text, "%zu", bytes) > 0,
@@ -260,10 +259,13 @@ run_sample(
     require(received == expected && finished >= started, "incomplete output");
     require(WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0, "producer exit");
     kpb_detach(&connection);
-    do {
-        waited = waitpid(status.broker_pid, &broker_status, 0);
-    } while (waited < 0 && errno == EINTR);
-    require(waited == status.broker_pid && WIFEXITED(broker_status), "broker exit");
+    /* The broker is not this process's child (kpb_spawn detaches it), so
+     * wait for it to disappear rather than for an exit status. */
+    for (waited = 0; waited < 5000; waited++) {
+        if (kill(status.broker_pid, 0) != 0 && errno == ESRCH) break;
+        usleep(1000);
+    }
+    require(waited < 5000, "broker exit");
 
     if (mode != BENCHMARK_PLAIN && !replay) {
         struct stat transcript;

@@ -2407,12 +2407,27 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
         return KPB_ERR_SYSTEM;
     }
     if (pid == 0) {
-        int code;
+        /* Detach through an intermediate child so the persistent broker is
+         * never the caller's child: a long-lived embedder with the default
+         * SIGCHLD disposition would otherwise collect one zombie per
+         * finished session, and with a null status it is never told the
+         * pid it would have to reap.  The broker reports its own pid in the
+         * readiness reply. */
+        pid_t broker = fork();
         close(ready_pipe[0]);
-        code = server_main(options, session_id, ready_pipe[1]);
-        _exit(code);
+        if (broker < 0) {
+            memset(&ready, 0, sizeof ready);
+            ready.error_number = errno ? errno : EAGAIN;
+            (void)write_all_fd(ready_pipe[1], &ready, sizeof ready);
+            _exit(255);
+        }
+        if (broker == 0) _exit(server_main(options, session_id, ready_pipe[1]));
+        _exit(0);
     }
     close(ready_pipe[1]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        /* retry; ECHILD means the caller's own handler reaped it */
+    }
     if (read_all_fd(ready_pipe[0], &ready, sizeof ready) < 0) {
         int saved = errno;
         close(ready_pipe[0]);

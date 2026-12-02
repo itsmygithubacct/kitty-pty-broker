@@ -48,6 +48,7 @@ static char test_program_path[KPB_PATH_MAX];
 static const char *test_program;
 
 static void wait_for_session_end(const char *session_id);
+static void wait_for_pid_gone(pid_t pid);
 static void raw_write(int fd, const void *data, size_t size);
 
 static void
@@ -1273,6 +1274,50 @@ test_runtime_directory_mode_is_repaired(void) {
     CHECK(rmdir(base) == 0);
 }
 
+/* A long-lived embedder that leaves SIGCHLD at its default must not collect
+ * a zombie per finished session: kpb_spawn reaps its own intermediate and
+ * the broker is never this process's child. */
+static void
+test_finished_brokers_leave_no_zombies(void) {
+    char *command[] = {"/bin/true", NULL};
+    char id[32];
+    pid_t brokers[4];
+    kpb_spawn_options options;
+    kpb_status status;
+    int index;
+    int child_status;
+
+    CHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
+    for (index = 0; index < 4; index++) {
+        CHECK(snprintf(id, sizeof id, "reaped%d", index) < (int)sizeof id);
+        kpb_spawn_options_init(&options);
+        options.runtime_dir = runtime_dir;
+        options.session_id = id;
+        options.cwd = "/tmp";
+        options.argv = command;
+        CHECK(kpb_spawn(&options, &status) == KPB_OK);
+        CHECK(status.broker_pid > 0);
+        brokers[index] = status.broker_pid;
+        /* The intermediate is already gone, so nothing is left to reap. */
+        CHECK(waitpid(-1, &child_status, WNOHANG) <= 0);
+    }
+    for (index = 0; index < 4; index++) {
+        CHECK(snprintf(id, sizeof id, "reaped%d", index) < (int)sizeof id);
+        wait_for_session_end(id);
+        CHECK(waitpid(brokers[index], &child_status, WNOHANG) < 0 && errno == ECHILD);
+        wait_for_pid_gone(brokers[index]);
+    }
+    /* A null status pointer is just as clean. */
+    kpb_spawn_options_init(&options);
+    options.runtime_dir = runtime_dir;
+    options.session_id = "reapednull";
+    options.cwd = "/tmp";
+    options.argv = command;
+    CHECK(kpb_spawn(&options, NULL) == KPB_OK);
+    wait_for_session_end("reapednull");
+    CHECK(waitpid(-1, &child_status, WNOHANG) <= 0);
+}
+
 /* A refused frame whose peer has already gone must fail the write, not kill
  * the test process with SIGPIPE before any check can report. */
 static void
@@ -2490,6 +2535,17 @@ test_observer_replay_truncation_is_flagged(void) {
     wait_for_session_end("truncate");
 }
 
+/* A broker this process does not parent is reaped by its new parent. */
+static void
+wait_for_pid_gone(pid_t pid) {
+    int attempt;
+    for (attempt = 0; attempt < 500; attempt++) {
+        if (kill(pid, 0) != 0 && errno == ESRCH) return;
+        usleep(10000);
+    }
+    FAIL("killed broker was never reaped");
+}
+
 static int
 ignore_session(const kpb_status *status, void *data) {
     (void)status;
@@ -2521,11 +2577,12 @@ test_dead_session_directory_is_reaped(void) {
         session_dir, sizeof session_dir, "%s/sessions/corpse",
         runtime_dir) < (int)sizeof session_dir);
 
-    /* Kill the broker the way the OOM killer would: no cleanup runs.  This
-     * process is the broker's parent, so also reap the zombie - a pid that
-     * still exists, even as a zombie, must and does count as alive. */
+    /* Kill the broker the way the OOM killer would: no cleanup runs.  The
+     * broker is not this process's child; wait until whoever inherited it
+     * has reaped it - a pid that still exists, even as a zombie, must and
+     * does count as alive. */
     CHECK(kill(status.broker_pid, SIGKILL) == 0);
-    CHECK(waitpid(status.broker_pid, NULL, 0) == status.broker_pid);
+    wait_for_pid_gone(status.broker_pid);
     (void)kill(status.child_pid, SIGKILL);
     CHECK(lstat(session_dir, &probe) == 0);
 
@@ -2536,7 +2593,7 @@ test_dead_session_directory_is_reaped(void) {
     /* And a corpse a spawn never touches is reaped by the list walk. */
     CHECK(kpb_spawn(&options, &status) == KPB_OK);
     CHECK(kill(status.broker_pid, SIGKILL) == 0);
-    CHECK(waitpid(status.broker_pid, NULL, 0) == status.broker_pid);
+    wait_for_pid_gone(status.broker_pid);
     (void)kill(status.child_pid, SIGKILL);
     CHECK(lstat(session_dir, &probe) == 0);
     /* SIGKILL is asynchronous: until the killed processes have released the
@@ -2682,6 +2739,7 @@ main(int argc, char **argv) {
     RUN(test_runtime_directory_mode_is_repaired);
     RUN(test_refused_frame_to_closed_peer_is_survivable);
     CHECK(kpb_prepare_runtime(runtime_dir) == KPB_OK);
+    RUN(test_finished_brokers_leave_no_zombies);
     RUN(test_spawn_detach_replay_and_exit);
     RUN(test_transcript_elides_graphics);
     RUN(test_transcript_keeps_graphics_when_asked);
