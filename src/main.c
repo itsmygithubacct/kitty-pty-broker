@@ -377,6 +377,7 @@ usage(FILE *stream) {
 int
 main(int argc, char **argv) {
     char runtime_buffer[KPB_PATH_MAX];
+    char cwd_buffer[KPB_PATH_MAX];
     const char *runtime_dir = NULL;
     const char *command;
     int index = 1;
@@ -462,7 +463,7 @@ main(int argc, char **argv) {
             if (result != KPB_OK) return report_result("generate session id", result);
             id = generated;
         }
-        cwd = getcwd(runtime_buffer, sizeof runtime_buffer);
+        cwd = getcwd(cwd_buffer, sizeof cwd_buffer);
         if (!cwd) return report_result("get current directory", KPB_ERR_SYSTEM);
         get_size(&size);
         options.runtime_dir = runtime_dir;

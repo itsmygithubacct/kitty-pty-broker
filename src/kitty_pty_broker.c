@@ -217,17 +217,38 @@ valid_component(const char *value) {
 static kpb_result
 ensure_private_directory(const char *path, bool create) {
     struct stat status;
+    int fd;
+    kpb_result result = KPB_OK;
     if (!path || path[0] != '/') return KPB_ERR_INVALID;
-    if (lstat(path, &status) != 0) {
-        if (errno != ENOENT || !create) return errno == ENOENT ? KPB_ERR_NOT_FOUND : KPB_ERR_SYSTEM;
-        if (mkdir(path, 0700) != 0) return KPB_ERR_SYSTEM;
+    if (create && mkdir(path, 0700) != 0 && errno != EEXIST) {
+        return errno == ENOENT ? KPB_ERR_NOT_FOUND : KPB_ERR_SYSTEM;
+    }
+    /* Check and repair the directory through one descriptor, so the mode is
+     * applied to the object whose type and owner were verified.  Any mode
+     * other than exactly 0700 is corrected: an owner-only 0500 directory is as
+     * unusable as a group-writable one is unsafe. */
+    fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return KPB_ERR_NOT_FOUND;
+        if (errno == ELOOP || errno == ENOTDIR) return KPB_ERR_SECURITY;
+        if (errno != EACCES) return KPB_ERR_SYSTEM;
+        /* An owned directory without read permission cannot be opened; fall
+         * back to the path, refusing anything but a real owned directory. */
         if (lstat(path, &status) != 0) return KPB_ERR_SYSTEM;
+        if (S_ISLNK(status.st_mode) || !S_ISDIR(status.st_mode) || status.st_uid != geteuid()) {
+            return KPB_ERR_SECURITY;
+        }
+        return chmod(path, 0700) == 0 ? KPB_OK : KPB_ERR_SYSTEM;
     }
-    if (S_ISLNK(status.st_mode) || !S_ISDIR(status.st_mode) || status.st_uid != geteuid()) {
-        return KPB_ERR_SECURITY;
+    if (fstat(fd, &status) != 0) {
+        result = KPB_ERR_SYSTEM;
+    } else if (!S_ISDIR(status.st_mode) || status.st_uid != geteuid()) {
+        result = KPB_ERR_SECURITY;
+    } else if ((status.st_mode & 0777) != 0700 && fchmod(fd, 0700) != 0) {
+        result = KPB_ERR_SYSTEM;
     }
-    if ((status.st_mode & 077) != 0 && chmod(path, 0700) != 0) return KPB_ERR_SYSTEM;
-    return KPB_OK;
+    close(fd);
+    return result;
 }
 
 static kpb_result

@@ -1240,6 +1240,39 @@ raw_read_exactly(int fd, void *data, size_t size) {
     return true;
 }
 
+/* An owned runtime directory with any mode but 0700 is repaired, including
+ * an owner-only one that cannot be written; a symlink is never followed. */
+static void
+test_runtime_directory_mode_is_repaired(void) {
+    char base[] = "/tmp/kitty-pty-broker-mode.XXXXXX";
+    char private_dir[KPB_PATH_MAX];
+    char link_path[KPB_PATH_MAX];
+    struct stat probe;
+    static const mode_t modes[] = {0500, 0000, 0755, 0770};
+    size_t index;
+
+    CHECK(mkdtemp(base) != NULL);
+    CHECK(snprintf(private_dir, sizeof private_dir, "%s/runtime", base) < (int)sizeof private_dir);
+    CHECK(snprintf(link_path, sizeof link_path, "%s/link", base) < (int)sizeof link_path);
+    CHECK(mkdir(private_dir, 0700) == 0);
+    for (index = 0; index < sizeof modes / sizeof modes[0]; index++) {
+        CHECK(chmod(private_dir, modes[index]) == 0);
+        CHECK(kpb_prepare_runtime(private_dir) == KPB_OK);
+        CHECK(stat(private_dir, &probe) == 0);
+        CHECK((probe.st_mode & 0777) == 0700);
+    }
+    CHECK(symlink(private_dir, link_path) == 0);
+    CHECK(kpb_prepare_runtime(link_path) == KPB_ERR_SECURITY);
+    CHECK(unlink(link_path) == 0);
+    {
+        char sessions[KPB_PATH_MAX];
+        CHECK(snprintf(sessions, sizeof sessions, "%s/sessions", private_dir) < (int)sizeof sessions);
+        CHECK(rmdir(sessions) == 0);
+    }
+    CHECK(rmdir(private_dir) == 0);
+    CHECK(rmdir(base) == 0);
+}
+
 /* A refused frame whose peer has already gone must fail the write, not kill
  * the test process with SIGPIPE before any check can report. */
 static void
@@ -2646,6 +2679,7 @@ main(int argc, char **argv) {
     cleanup_owner = getpid();
     CHECK(atexit(cleanup_after_failure) == 0);
     RUN(test_ids);
+    RUN(test_runtime_directory_mode_is_repaired);
     RUN(test_refused_frame_to_closed_peer_is_survivable);
     CHECK(kpb_prepare_runtime(runtime_dir) == KPB_OK);
     RUN(test_spawn_detach_replay_and_exit);
