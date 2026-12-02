@@ -2676,6 +2676,98 @@ test_reaping_never_removes_a_live_session(void) {
     terminate_and_reap("alive");
 }
 
+static pid_t
+dead_pid(void) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) _exit(0);
+    CHECK(waitpid(pid, NULL, 0) == pid);
+    return pid;
+}
+
+static void
+write_test_file(const char *directory, const char *name, const char *text) {
+    char path[KPB_PATH_MAX];
+    FILE *stream;
+    CHECK(snprintf(path, sizeof path, "%s/%s", directory, name) < (int)sizeof path);
+    stream = fopen(path, "w");
+    CHECK(stream != NULL);
+    CHECK(fputs(text, stream) >= 0);
+    CHECK(fclose(stream) == 0);
+}
+
+static bool
+test_file_exists(const char *directory, const char *name) {
+    char path[KPB_PATH_MAX];
+    struct stat probe;
+    CHECK(snprintf(path, sizeof path, "%s/%s", directory, name) < (int)sizeof path);
+    return lstat(path, &probe) == 0;
+}
+
+static void
+remove_test_file(const char *directory, const char *name) {
+    char path[KPB_PATH_MAX];
+    CHECK(snprintf(path, sizeof path, "%s/%s", directory, name) < (int)sizeof path);
+    CHECK(unlink(path) == 0);
+}
+
+/* Listing reaps corpses, so it must never act outside a verified session
+ * directory: not through a symlinked session entry, and not at all in a
+ * sessions tree that someone else could have written. */
+static void
+test_reaping_stays_inside_private_directories(void) {
+    char outside[] = "/tmp/kitty-pty-broker-outside.XXXXXX";
+    char shared[] = "/tmp/kitty-pty-broker-shared.XXXXXX";
+    char planted[KPB_PATH_MAX];
+    char sessions[KPB_PATH_MAX];
+    char corpse[KPB_PATH_MAX];
+    char metadata[128];
+
+    CHECK(snprintf(
+        metadata, sizeof metadata,
+        "version=1\nid=x\nbroker_pid=%ld\nchild_pid=1\nstarted_millis=0\n",
+        (long)dead_pid()) < (int)sizeof metadata);
+
+    /* A session entry that is a symlink to some other directory. */
+    CHECK(mkdtemp(outside) != NULL);
+    write_test_file(outside, "metadata", metadata);
+    write_test_file(outside, "journal.bin", "keep");
+    write_test_file(outside, "control.sock", "keep");
+    CHECK(snprintf(planted, sizeof planted, "%s/sessions/planted", runtime_dir) < (int)sizeof planted);
+    CHECK(symlink(outside, planted) == 0);
+    CHECK(kpb_list(runtime_dir, ignore_session, NULL) == KPB_OK);
+    CHECK(test_file_exists(outside, "metadata"));
+    CHECK(test_file_exists(outside, "journal.bin"));
+    CHECK(test_file_exists(outside, "control.sock"));
+    CHECK(unlink(planted) == 0);
+
+    /* A corpse in a sessions tree writable by others is left alone; the same
+     * corpse is reaped once the tree is private again, and an unrelated file
+     * inside it keeps its directory. */
+    CHECK(mkdtemp(shared) != NULL);
+    CHECK(kpb_prepare_runtime(shared) == KPB_OK);
+    CHECK(snprintf(sessions, sizeof sessions, "%s/sessions", shared) < (int)sizeof sessions);
+    CHECK(snprintf(corpse, sizeof corpse, "%s/corpse", sessions) < (int)sizeof corpse);
+    CHECK(mkdir(corpse, 0700) == 0);
+    write_test_file(corpse, "metadata", metadata);
+    CHECK(chmod(sessions, 0777) == 0);
+    CHECK(kpb_list(shared, ignore_session, NULL) == KPB_OK);
+    CHECK(test_file_exists(corpse, "metadata"));
+    CHECK(chmod(sessions, 0700) == 0);
+    write_test_file(corpse, "notes", "unrelated");
+    CHECK(kpb_list(shared, ignore_session, NULL) == KPB_OK);
+    CHECK(test_file_exists(corpse, "notes"));
+    CHECK(!test_file_exists(corpse, "metadata"));
+    remove_test_file(corpse, "notes");
+    CHECK(rmdir(corpse) == 0);
+    CHECK(rmdir(sessions) == 0);
+    CHECK(rmdir(shared) == 0);
+    remove_test_file(outside, "metadata");
+    remove_test_file(outside, "journal.bin");
+    remove_test_file(outside, "control.sock");
+    CHECK(rmdir(outside) == 0);
+}
+
 static void
 test_transcript_absent_by_default(void) {
     char *command[] = {"/bin/sh", "-c", "printf 'no-transcript\\n'", NULL};
@@ -2777,6 +2869,7 @@ main(int argc, char **argv) {
     RUN(test_terminate);
     RUN(test_dead_session_directory_is_reaped);
     RUN(test_reaping_never_removes_a_live_session);
+    RUN(test_reaping_stays_inside_private_directories);
     {
         char sessions[4096];
         snprintf(sessions, sizeof sessions, "%s/sessions", runtime_dir);

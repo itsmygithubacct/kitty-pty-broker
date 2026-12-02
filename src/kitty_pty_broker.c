@@ -2267,12 +2267,12 @@ fail_after_ready:
  * leaves the directory alone, so a live or merely slow session is never
  * destroyed. */
 static bool
-session_is_stale(const session_paths *paths) {
+session_is_stale_at(int session_fd) {
     char data[2048];
     ssize_t size;
     const char *line;
     long pid = -1;
-    int fd = open(paths->metadata_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = openat(session_fd, "metadata", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     size = read(fd, data, sizeof data - 1);
     close(fd);
@@ -2295,28 +2295,70 @@ session_is_stale(const session_paths *paths) {
     return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
 }
 
-/* Remove a directory session_is_stale() has vouched for.  Best-effort, and
- * rmdir is the commit point: it fails if anything unexpected is still
- * inside, which is the safe direction.  Callers hold the sessions-directory
- * lock across both the proof and this removal. */
+/* A directory reaping may act inside: a real directory, owned by this user,
+ * and writable by nobody else, so no other user can have planted or swapped
+ * anything in it. */
+static bool
+private_directory_fd(int fd) {
+    struct stat status;
+    return fstat(fd, &status) == 0 && S_ISDIR(status.st_mode) &&
+           status.st_uid == geteuid() && (status.st_mode & 022) == 0;
+}
+
+/* Open the sessions directory for reaping, verifying it and the runtime
+ * directory that contains it.  Returns -1 when either is missing, a symbolic
+ * link, or not private to this user: a tree someone else controls is listed
+ * but never cleaned. */
+static int
+open_private_sessions_dir(const session_paths *paths) {
+    int runtime_fd = open(paths->runtime_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int sessions_fd;
+    if (runtime_fd < 0) return -1;
+    if (!private_directory_fd(runtime_fd)) {
+        close(runtime_fd);
+        return -1;
+    }
+    sessions_fd = openat(runtime_fd, "sessions", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(runtime_fd);
+    if (sessions_fd < 0) return -1;
+    if (!private_directory_fd(sessions_fd)) {
+        close(sessions_fd);
+        return -1;
+    }
+    return sessions_fd;
+}
+
+/* Reap the session directory `name` under a verified sessions directory if
+ * its metadata proves the broker gone.  Every step is relative to verified
+ * descriptors and refuses symbolic links, so nothing outside the session
+ * directory can be touched.  Best-effort, and rmdir is the commit point: it
+ * fails if anything unexpected is still inside, which is the safe direction.
+ * Callers hold the sessions-directory lock across both the proof and this
+ * removal. */
 static void
-reap_stale_session(const session_paths *paths) {
-    (void)unlink(paths->socket_path);
-    (void)unlink(paths->journal_path);
-    (void)unlink(paths->metadata_path);
-    (void)rmdir(paths->session_dir);
+reap_session_if_stale(int sessions_fd, const char *name) {
+    int session_fd = openat(sessions_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (session_fd < 0) return;
+    if (private_directory_fd(session_fd) && session_is_stale_at(session_fd)) {
+        (void)unlinkat(session_fd, "control.sock", 0);
+        (void)unlinkat(session_fd, "journal.bin", 0);
+        (void)unlinkat(session_fd, "metadata", 0);
+        (void)unlinkat(sessions_fd, name, AT_REMOVEDIR);
+    }
+    close(session_fd);
 }
 
 /* Serialise reaping against session creation.  The staleness proof and the
  * unlinks are two separate steps, and two same-uid callers respawning one ID
  * could otherwise interleave them: the first reaps the corpse and recreates
  * the directory, and the second - still holding its ESRCH proof from the old
- * metadata - unlinks the fresh socket and journal by path.  An exclusive
- * lock on the sessions directory makes proof, removal, and recreation one
- * step; every holder releases it within microseconds. */
+ * metadata - unlinks the fresh socket and journal.  An exclusive lock on the
+ * sessions directory makes proof, removal, and recreation one step; every
+ * holder releases it within microseconds.  The returned descriptor is the
+ * verified sessions directory itself, or -1 if it is not private. */
 static int
 lock_sessions_dir(const session_paths *paths) {
-    int fd = open(paths->sessions_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open_private_sessions_dir(paths);
     if (fd < 0) return -1;
     while (flock(fd, LOCK_EX) != 0) {
         if (errno == EINTR) continue;
@@ -2369,11 +2411,7 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
             /* A leftover directory whose broker is provably gone must not
              * block this ID forever: a stable `run --id` pane could otherwise
              * never be respawned after the machine OOM-killed its broker. */
-            if (!session_is_stale(&paths)) {
-                close(lock_fd);
-                return KPB_ERR_EXISTS;
-            }
-            reap_stale_session(&paths);
+            reap_session_if_stale(lock_fd, session_id);
             if (lstat(paths.session_dir, &existing) == 0) {
                 close(lock_fd);
                 return KPB_ERR_EXISTS;
@@ -2799,7 +2837,7 @@ kpb_list(const char *runtime_dir, kpb_list_callback callback, void *data) {
             if (build_paths(runtime_dir, entry->d_name, &stale) == KPB_OK) {
                 int lock_fd = lock_sessions_dir(&stale);
                 if (lock_fd >= 0) {
-                    if (session_is_stale(&stale)) reap_stale_session(&stale);
+                    reap_session_if_stale(lock_fd, entry->d_name);
                     close(lock_fd);
                 }
             }

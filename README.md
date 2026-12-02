@@ -237,6 +237,10 @@ Anything short of proof — metadata missing or a pid that still exists — leav
 the directory untouched, so a live session is never reaped. Proof, removal, and
 recreation are serialised through a lock on the sessions directory, so two
 concurrent respawns of the same ID cannot reap each other's fresh session.
+Reaping happens only inside runtime, sessions and session directories that are
+real directories owned by the current user and writable by nobody else; every
+read and removal is relative to those verified descriptors and refuses symbolic
+links, so a tree someone else controls is listed but never cleaned.
 
 ## License
 
