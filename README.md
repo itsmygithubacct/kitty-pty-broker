@@ -62,7 +62,9 @@ kitty-pty-broker --runtime-dir "$XDG_RUNTIME_DIR/kpb" tui
 `run` starts the broker and attaches the current terminal. Disconnecting that
 client leaves the session alive. `kill` is the deliberate termination path;
 the broker first sends `SIGTERM` to every process group in the pane's terminal
-session, then `SIGKILL` after a bounded grace period.
+session, then `SIGKILL` after a bounded grace period. That pass reaches every
+remaining member of the session, even when the session leader exits first, so a
+job that ignores `SIGTERM` does not outlive a killed pane.
 
 `tui` opens the interactive session manager. Detached sessions are sorted
 first; use the arrow keys or `j`/`k` to select one, Enter to attach, `x` to

@@ -2897,7 +2897,7 @@ wait_for_pid_gone(pid_t pid) {
         if (kill(pid, 0) != 0 && errno == ESRCH) return;
         usleep(10000);
     }
-    FAIL("killed broker was never reaped");
+    FAIL("process was never reaped");
 }
 
 static int
@@ -3356,6 +3356,48 @@ test_spawn_with_closed_standard_descriptors(void) {
     CHECK(unlink(marker) == 0);
 }
 
+/* Terminating a session whose leader exits promptly must still reach a job
+ * that ignored SIGTERM: it is killed at the grace deadline rather than left
+ * running after the session is gone. */
+static void
+test_terminate_collects_jobs_outliving_the_leader(void) {
+    char pid_file[KPB_PATH_MAX];
+    char script[KPB_PATH_MAX + 128];
+    char *command[] = {"/bin/sh", "-c", script, NULL};
+    kpb_spawn_options options;
+    FILE *stream;
+    long job = 0;
+    int attempt;
+
+    CHECK(snprintf(pid_file, sizeof pid_file, "%s/survivor.pid", runtime_dir) <
+          (int)sizeof pid_file);
+    CHECK(snprintf(
+        script, sizeof script,
+        "sh -c 'trap \"\" TERM HUP; echo $$ > %s; exec sleep 60' & wait",
+        pid_file) < (int)sizeof script);
+    kpb_spawn_options_init(&options);
+    options.runtime_dir = runtime_dir;
+    options.session_id = "survivor";
+    options.cwd = "/tmp";
+    options.argv = command;
+    CHECK(kpb_spawn(&options, NULL) == KPB_OK);
+    for (attempt = 0; attempt < 300; attempt++) {
+        stream = fopen(pid_file, "r");
+        if (stream) {
+            if (fscanf(stream, "%ld", &job) != 1) job = 0;
+            fclose(stream);
+        }
+        if (job > 0) break;
+        usleep(10000);
+    }
+    CHECK(job > 0);
+    usleep(100000);
+    CHECK(kpb_terminate(runtime_dir, "survivor") == KPB_OK);
+    wait_for_session_end("survivor");
+    wait_for_pid_gone((pid_t)job);
+    CHECK(unlink(pid_file) == 0);
+}
+
 static void
 test_transcript_absent_by_default(void) {
     char *command[] = {"/bin/sh", "-c", "printf 'no-transcript\\n'", NULL};
@@ -3463,6 +3505,7 @@ main(int argc, char **argv) {
     RUN(test_a_write_stalled_client_does_not_stop_the_broker);
     RUN(test_slow_reader_keeps_replay_tail_and_exit);
     RUN(test_terminate);
+    RUN(test_terminate_collects_jobs_outliving_the_leader);
     RUN(test_hung_up_pty_does_not_spin);
     RUN(test_list_skips_unresponsive_session);
     RUN(test_dead_session_directory_is_reaped);

@@ -1433,6 +1433,63 @@ signal_child_session(pid_t session_id, int signal_number) {
     (void)killpg(session_id, signal_number);
 }
 
+/* Whether any live (non-zombie) process other than the broker still belongs
+ * to the pane's terminal session. */
+static bool
+session_has_members(pid_t session_id) {
+    DIR *directory;
+    struct dirent *entry;
+    bool found = false;
+    if (session_id <= 0) return false;
+    directory = opendir("/proc");
+    if (!directory) return false;
+    while (!found && (entry = readdir(directory))) {
+        char path[64];
+        char data[512];
+        const char *field;
+        char state;
+        long session = -1;
+        ssize_t size;
+        int fd;
+        char *end = NULL;
+        long value;
+        errno = 0;
+        value = strtol(entry->d_name, &end, 10);
+        if (errno || !end || *end || value <= 0 || value > INT32_MAX) continue;
+        if ((pid_t)value == getpid()) continue;
+        if (snprintf(path, sizeof path, "/proc/%ld/stat", value) >= (int)sizeof path) continue;
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        size = read(fd, data, sizeof data - 1);
+        close(fd);
+        if (size <= 0) continue;
+        data[size] = '\0';
+        /* "pid (comm) state ppid pgrp session ..."; comm may hold spaces. */
+        field = strrchr(data, ')');
+        if (!field || sscanf(field + 1, " %c %*d %*d %ld", &state, &session) != 2) continue;
+        if (session == (long)session_id && state != 'Z') found = true;
+    }
+    closedir(directory);
+    return found;
+}
+
+/* The leader exiting is not the end of a requested termination: a job that
+ * ignored SIGTERM can outlive it.  Keep watching the terminal session until
+ * it is empty or the grace deadline passes, then SIGKILL what remains, so
+ * nothing keeps running after the session has left the manager. */
+static void
+finish_termination(server_state *server) {
+    if (!server->terminate_requested || server->terminate_deadline == UINT64_MAX) return;
+    while (session_has_members(server->child_pid)) {
+        if (monotonic_millis() >= server->terminate_deadline) {
+            signal_child_session(server->child_pid, SIGKILL);
+            break;
+        }
+        usleep(20000);
+    }
+    server->terminate_deadline = UINT64_MAX;
+}
+
 static void
 request_termination(server_state *server) {
     if (server->terminate_requested) return;
@@ -2151,6 +2208,7 @@ server_loop(server_state *server) {
         }
     }
     drain_pty(server);
+    finish_termination(server);
     {
         kpb_wire_exit wire;
         wire.wait_status = htonl((uint32_t)child_status);
