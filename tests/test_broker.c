@@ -2583,6 +2583,76 @@ test_skipped_output_is_recoverable_by_resume(void) {
     terminate_and_reap("skiprecover");
 }
 
+/* A journal write error must cost replay, not the pane: live output keeps
+ * reaching the attached client, the child keeps running, and status reports
+ * the error with history marked incomplete.  The file-size limit is
+ * inherited by the broker and hit by the unbounded journal mid-flood. */
+static void
+test_journal_write_failure_keeps_pane(void) {
+    char *command[] = {(char *)test_program, "--gated-writer-child", NULL};
+    static const char done_marker[] = "WRITER_DONE";
+    unsigned char buffer[KPB_IO_CHUNK];
+    kpb_spawn_options options;
+    kpb_connection client;
+    kpb_status status;
+    struct rlimit saved;
+    struct rlimit limited;
+    void (*saved_xfsz)(int);
+    size_t x_count = 0;
+    size_t done_matched = 0;
+    bool done_seen = false;
+
+    kpb_spawn_options_init(&options);
+    options.runtime_dir = runtime_dir;
+    options.session_id = "journalfail";
+    options.cwd = "/tmp";
+    options.argv = command;
+    options.journal_limit = 0;
+    CHECK(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    limited = saved;
+    limited.rlim_cur = 64U * 1024U;
+    saved_xfsz = signal(SIGXFSZ, SIG_IGN);
+    CHECK(saved_xfsz != SIG_ERR);
+    CHECK(setrlimit(RLIMIT_FSIZE, &limited) == 0);
+    CHECK(kpb_spawn(&options, &status) == KPB_OK);
+    CHECK(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+    CHECK(signal(SIGXFSZ, saved_xfsz) != SIG_ERR);
+
+    CHECK(kpb_attach(runtime_dir, "journalfail", 30, 100, 0, 0, &client) == KPB_OK);
+    (void)read_until_replay_done(&client, buffer, sizeof buffer);
+    CHECK(kpb_send_input(&client, "g", 1) == KPB_OK);
+    while (x_count < WRITER_CHILD_BYTES || !done_seen) {
+        kpb_event event;
+        size_t index;
+        wait_readable(client.fd);
+        CHECK(kpb_receive(&client, buffer, sizeof buffer, &event) == KPB_OK);
+        CHECK(event.type == KPB_EVENT_OUTPUT || event.type == KPB_EVENT_REPLAY_DONE);
+        if (event.type != KPB_EVENT_OUTPUT) continue;
+        for (index = 0; index < event.size; index++) {
+            if (buffer[index] == 'x') x_count++;
+            if (buffer[index] == (unsigned char)done_marker[done_matched]) {
+                if (done_marker[++done_matched] == '\0') done_seen = true;
+            } else {
+                done_matched = buffer[index] == (unsigned char)done_marker[0] ? 1 : 0;
+            }
+        }
+    }
+    CHECK(x_count == WRITER_CHILD_BYTES);
+
+    CHECK(kpb_query_status(runtime_dir, "journalfail", &status) == KPB_OK);
+    CHECK(status.journal_error == EFBIG);
+    CHECK(!status.replay_complete);
+    CHECK(kill(status.child_pid, 0) == 0);
+    kpb_detach(&client);
+    wait_until_detached("journalfail");
+
+    /* A fresh attach gets no replay but is still live. */
+    CHECK(kpb_attach(runtime_dir, "journalfail", 30, 100, 0, 0, &client) == KPB_OK);
+    CHECK(read_until_replay_done(&client, buffer, sizeof buffer) == 0);
+    kpb_detach(&client);
+    terminate_and_reap("journalfail");
+}
+
 /* An observer owed more history than the replay bound gets a trimmed,
  * explicitly flagged stream rather than being silently dropped. */
 static void
@@ -3036,6 +3106,7 @@ main(int argc, char **argv) {
     RUN(test_receive_reports_a_skipped_oversized_frame);
     RUN(test_skipped_output_is_recoverable_by_resume);
     RUN(test_observer_replay_truncation_is_flagged);
+    RUN(test_journal_write_failure_keeps_pane);
     RUN(test_tui);
     RUN(test_a_stalled_client_does_not_stop_the_broker);
     RUN(test_a_write_stalled_client_does_not_stop_the_broker);

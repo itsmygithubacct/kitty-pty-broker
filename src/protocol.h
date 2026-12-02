@@ -156,6 +156,8 @@ typedef struct {
     kpb_wire_status base;
     uint32_t transcript_state;   /* kpb_transcript_state */
     int32_t transcript_error;    /* errno of the failure, 0 when none */
+    int32_t journal_error;       /* errno that disabled replay, 0 when none */
+    uint32_t reserved;
 } kpb_wire_status_ext;
 
 #endif

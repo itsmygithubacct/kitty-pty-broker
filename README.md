@@ -185,6 +185,12 @@ frontend can reconstruct terminal state. The default journal limit is 64 MiB.
 When the limit is reached, the broker starts a new replay epoch with a terminal
 reset and marks the status as incomplete; this bounds storage without
 pretending an arbitrarily long raw terminal stream is a serializable snapshot.
+A journal write error (a full runtime filesystem, an exhausted quota) never
+stops the pane: the broker gives up replay for that session, empties the
+journal, starts a new epoch, ends any replay in progress, and keeps delivering
+live output and writing the transcript. Status keeps the error
+(`kpb_status.journal_error`, `"journal_error"` in JSON) and reports history as
+incomplete.
 
 ## Transcripts
 

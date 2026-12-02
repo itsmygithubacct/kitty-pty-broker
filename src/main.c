@@ -398,10 +398,16 @@ transcript_state_name(int state) {
  * stderr so nothing that parses stdout changes. */
 static void
 warn_transcript(const kpb_status *status) {
-    if (status->transcript_state != KPB_TRANSCRIPT_FAILED) return;
-    fprintf(
-        stderr, "kitty-pty-broker: %s: transcript stopped: %s\n",
-        status->session_id, transcript_error_text(status->transcript_error));
+    if (status->transcript_state == KPB_TRANSCRIPT_FAILED) {
+        fprintf(
+            stderr, "kitty-pty-broker: %s: transcript stopped: %s\n",
+            status->session_id, transcript_error_text(status->transcript_error));
+    }
+    if (status->journal_error) {
+        fprintf(
+            stderr, "kitty-pty-broker: %s: replay journal stopped: %s\n",
+            status->session_id, strerror(status->journal_error));
+    }
 }
 
 static void
@@ -433,6 +439,9 @@ print_status_json(const kpb_status *status) {
     } else {
         fputs("null", stdout);
     }
+    fputs(",\"journal_error\":", stdout);
+    if (status->journal_error) json_string(strerror(status->journal_error));
+    else fputs("null", stdout);
     putchar('}');
 }
 

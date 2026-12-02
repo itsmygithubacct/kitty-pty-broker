@@ -132,6 +132,8 @@ typedef struct {
     uint64_t journal_epoch;
     uint64_t journal_limit;
     bool journal_complete;
+    /* errno of the write that disabled the journal, 0 while it works. */
+    int journal_error;
     uint64_t transcript_bytes;
     uint64_t transcript_limit;
     int transcript_graphics;
@@ -511,6 +513,7 @@ status_to_wire_ext(const server_state *server, kpb_wire_status_ext *wire) {
     status_to_wire(server, &wire->base);
     wire->transcript_state = htonl((uint32_t)server->transcript_state);
     wire->transcript_error = (int32_t)htonl((uint32_t)server->transcript_error);
+    wire->journal_error = (int32_t)htonl((uint32_t)server->journal_error);
 }
 
 static kpb_result
@@ -1756,9 +1759,35 @@ transcript_failed(server_state *server, int error) {
     server->transcript_error = error ? error : EIO;
 }
 
+/* The journal only serves replay; losing it must not cost the pane.  On a
+ * write error (a full runtime filesystem, an exhausted quota) give it up for
+ * the rest of the session: empty it to release the space, start a new epoch
+ * so no cursor can resume into it, and mark history incomplete.  A client
+ * mid-replay gets REPLAY_DONE now and live output from here on, since the
+ * replay it was owed can no longer cover the bytes arriving.  Live output
+ * and the transcript carry on regardless. */
+static void
+journal_failed(server_state *server, int error) {
+    server->journal_error = error ? error : EIO;
+    server->journal_complete = false;
+    if (ftruncate(server->journal_fd, 0) != 0) {
+        /* Nothing more to do: the journal is no longer read or written. */
+    }
+    server->journal_bytes = 0;
+    server->journal_epoch++;
+    if (server->client_fd >= 0 && server->client_replay_active) {
+        server->client_replay_active = false;
+        if (client_enqueue(server, KPB_FRAME_REPLAY_DONE, NULL, 0) != 0) {
+            close_client(server);
+        }
+    }
+}
+
 static int
 forward_pty_output(server_state *server, const unsigned char *data, size_t size) {
-    if (append_journal(server, data, size) != 0) return -1;
+    if (!server->journal_error && append_journal(server, data, size) != 0) {
+        journal_failed(server, errno);
+    }
     /* A transcript is best-effort: a full disk or a revoked directory must
      * not take down a live shell.  The failure is kept for status, and
      * closing the descriptor releases the writer lock. */
@@ -2904,6 +2933,7 @@ kpb_query_status(
         if (result == KPB_OK) {
             status->transcript_state = (int)ntohl(wire.transcript_state);
             status->transcript_error = (int)ntohl((uint32_t)wire.transcript_error);
+            status->journal_error = (int)ntohl((uint32_t)wire.journal_error);
         }
         return result;
     }

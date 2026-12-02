@@ -105,6 +105,10 @@ typedef struct {
      * broker from an earlier build cannot report these and reads as OFF. */
     int transcript_state;
     int transcript_error;
+    /* Non-zero once a replay-journal write failed (the errno).  The pane
+     * keeps running and live output keeps flowing, but there is no replay
+     * from then on and replay_complete stays false. */
+    int journal_error;
 } kpb_status;
 
 typedef enum {
