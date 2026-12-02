@@ -90,6 +90,7 @@ typedef struct {
     unsigned char in[sizeof(kpb_frame_header)];
     size_t in_size;
     uint32_t generation;
+    uint16_t version;
 } observer_slot;
 
 /* Strictly above KPB_OBSERVER_REPLAY_MAX: a fresh replay must never by itself
@@ -145,6 +146,7 @@ typedef struct {
     uint64_t terminate_deadline;
     frame_queue client_out;
     bool client_replay_active;
+    uint16_t client_version;
     uint64_t client_replay_at;
     uint64_t client_replay_epoch;
     struct winsize size;
@@ -837,6 +839,7 @@ close_client(server_state *server) {
     server->client_fd = -1;
     frame_queue_release(&server->client_out);
     server->client_replay_active = false;
+    server->client_version = 0;
 }
 
 static void
@@ -904,6 +907,36 @@ observers_send(
         observer_slot *observer = &server->observers[slot];
         if (observer->fd < 0) continue;
         if (observer_enqueue(observer, type, payload, size) != 0 ||
+            observer_flush(observer) != 0) {
+            observer_close(server, slot);
+        }
+    }
+}
+
+static void
+cursor_to_wire(const server_state *server, uint64_t offset, kpb_wire_cursor *wire) {
+    wire->journal_epoch = host_to_be64(server->journal_epoch);
+    wire->journal_offset = host_to_be64(offset);
+}
+
+/* Tell every protocol-3 peer that is following live output where it now is:
+ * the current epoch, at the end of the journal.  Callers send this after the
+ * output that moved the epoch, so the position is exactly what the peer has
+ * received.  Older peers never see the frame. */
+static void
+send_cursor_updates(server_state *server) {
+    kpb_wire_cursor wire;
+    size_t slot;
+    cursor_to_wire(server, server->journal_bytes, &wire);
+    if (server->client_fd >= 0 && !server->client_replay_active &&
+        server->client_version >= 3 &&
+        client_enqueue(server, KPB_FRAME_CURSOR, &wire, sizeof wire) != 0) {
+        close_client(server);
+    }
+    for (slot = 0; slot < KPB_OBSERVER_MAX; slot++) {
+        observer_slot *observer = &server->observers[slot];
+        if (observer->fd < 0 || observer->version < 3) continue;
+        if (observer_enqueue(observer, KPB_FRAME_CURSOR, &wire, sizeof wire) != 0 ||
             observer_flush(observer) != 0) {
             observer_close(server, slot);
         }
@@ -1271,6 +1304,17 @@ feed_client_replay(server_state *server) {
         if (server->client_replay_epoch != server->journal_epoch) {
             server->client_replay_epoch = server->journal_epoch;
             server->client_replay_at = 0;
+            if (server->client_version >= 3) {
+                /* The replay now restarts from the top of a new epoch; a
+                 * protocol-3 client must count from there, not from the
+                 * position the attach reply gave it. */
+                kpb_wire_cursor wire;
+                cursor_to_wire(server, 0, &wire);
+                if (client_enqueue(server, KPB_FRAME_CURSOR, &wire, sizeof wire) != 0) {
+                    close_client(server);
+                    return;
+                }
+            }
             continue;
         }
         if (server->client_replay_at >= end) {
@@ -1523,6 +1567,7 @@ handle_v2_handshake(
             return;
         }
         server->client_fd = fd;
+        server->client_version = selected;
         if (client_enqueue(
                 server, KPB_FRAME_ATTACH_REPLY, &reply, sizeof reply) != 0) {
             close_client(server);
@@ -1558,6 +1603,7 @@ handle_v2_handshake(
         frame_queue_release(&observer->out);
         memset(observer, 0, sizeof *observer);
         observer->fd = fd;
+        observer->version = selected;
         observer->generation = ++server->observer_generation;
         server->observer_count++;
         /* Never apply_size here: an observer must not be able to resize the
@@ -1785,6 +1831,7 @@ journal_failed(server_state *server, int error) {
 
 static int
 forward_pty_output(server_state *server, const unsigned char *data, size_t size) {
+    uint64_t epoch = server->journal_epoch;
     if (!server->journal_error && append_journal(server, data, size) != 0) {
         journal_failed(server, errno);
     }
@@ -1803,6 +1850,7 @@ forward_pty_output(server_state *server, const unsigned char *data, size_t size)
         close_client(server);
     }
     observers_send(server, KPB_FRAME_OUTPUT, data, (uint32_t)size);
+    if (server->journal_epoch != epoch) send_cursor_updates(server);
     return 0;
 }
 
@@ -2214,6 +2262,14 @@ server_main(
     server.transcript_graphics = options->transcript_graphics;
     server.transcript_scan = TRANSCRIPT_TEXT;
     server.journal_complete = true;
+    /* Each broker starts its journal in a fresh, unpredictable epoch, so a
+     * cursor kept from an earlier session under the same ID can never match
+     * this one and resume into the middle of it.  53 bits keeps the value
+     * exact for JSON consumers that read numbers as doubles. */
+    if (random_bytes(&server.journal_epoch, sizeof server.journal_epoch) != 0) {
+        server.journal_epoch = server.started_millis;
+    }
+    server.journal_epoch &= (UINT64_C(1) << 53) - 1U;
     server.size.ws_row = options->rows ? options->rows : 24;
     server.size.ws_col = options->columns ? options->columns : 80;
     server.size.ws_xpixel = options->xpixel;
@@ -2874,6 +2930,15 @@ kpb_receive(
             event->type = KPB_EVENT_ERROR;
             event->size = payload_size;
             return KPB_OK;
+        case KPB_FRAME_CURSOR: {
+            kpb_wire_cursor wire;
+            if (payload_size != sizeof wire) return KPB_ERR_PROTOCOL;
+            memcpy(&wire, buffer, sizeof wire);
+            event->type = KPB_EVENT_CURSOR;
+            event->cursor_epoch = be64_to_host(wire.journal_epoch);
+            event->cursor_offset = be64_to_host(wire.journal_offset);
+            return KPB_OK;
+        }
         default:
             return KPB_ERR_PROTOCOL;
     }

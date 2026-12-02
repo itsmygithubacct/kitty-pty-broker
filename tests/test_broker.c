@@ -55,6 +55,18 @@ static void terminate_and_reap(const char *session_id);
 static void write_test_file(const char *directory, const char *name, const char *text);
 static void raw_write(int fd, const void *data, size_t size);
 
+/* kpb_receive for tests that track no cursor: a protocol-3 connection may
+ * see CURSOR updates interleaved with output whenever the journal rolls over,
+ * and they carry nothing such a test asserts on. */
+static kpb_result
+receive_event(kpb_connection *connection, void *buffer, size_t capacity, kpb_event *event) {
+    kpb_result result;
+    do {
+        result = kpb_receive(connection, buffer, capacity, event);
+    } while (result == KPB_OK && event->type == KPB_EVENT_CURSOR);
+    return result;
+}
+
 static void
 wait_readable(int fd) {
     struct pollfd descriptor = {.fd = fd, .events = POLLIN, .revents = 0};
@@ -73,7 +85,7 @@ read_until_replay_done(kpb_connection *connection, unsigned char *output, size_t
         kpb_event event;
         kpb_result result;
         wait_readable(connection->fd);
-        result = kpb_receive(connection, buffer, sizeof buffer, &event);
+        result = receive_event(connection, buffer, sizeof buffer, &event);
         CHECK(result == KPB_OK);
         if (event.type == KPB_EVENT_REPLAY_DONE) return used;
         CHECK(event.type == KPB_EVENT_OUTPUT);
@@ -90,7 +102,7 @@ read_until_exit(kpb_connection *connection, unsigned char *output, size_t *used,
         kpb_event event;
         kpb_result result;
         wait_readable(connection->fd);
-        result = kpb_receive(connection, buffer, sizeof buffer, &event);
+        result = receive_event(connection, buffer, sizeof buffer, &event);
         CHECK(result == KPB_OK);
         if (event.type == KPB_EVENT_EXIT) return event.exit_status;
         if (event.type == KPB_EVENT_REPLAY_DONE) continue;
@@ -144,7 +156,7 @@ test_spawn_detach_replay_and_exit(void) {
     while (!memmem(output, used, "before:", 7)) {
         kpb_event event;
         wait_readable(first.fd);
-        CHECK(kpb_receive(&first, output + used, sizeof output - used, &event) == KPB_OK);
+        CHECK(receive_event(&first, output + used, sizeof output - used, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_OUTPUT);
         used += event.size;
     }
@@ -167,7 +179,7 @@ test_spawn_detach_replay_and_exit(void) {
     while (!memmem(output, used, "one=alpha:", 10)) {
         kpb_event event;
         wait_readable(second.fd);
-        CHECK(kpb_receive(&second, output + used, sizeof output - used, &event) == KPB_OK);
+        CHECK(receive_event(&second, output + used, sizeof output - used, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_OUTPUT);
         used += event.size;
     }
@@ -464,7 +476,7 @@ test_large_input_backpressure(void) {
     while (!memmem(output, used, "READER_READY", 12)) {
         kpb_event event;
         wait_readable(connection.fd);
-        CHECK(kpb_receive(
+        CHECK(receive_event(
             &connection, output + used, sizeof output - used, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_OUTPUT);
         used += event.size;
@@ -942,7 +954,7 @@ capture_run(const char *session_id, capture *out, size_t observers) {
     for (index = 0; index < observers; index++) {
         kpb_attach_result observed;
         CHECK(kpb_observe(runtime_dir, session_id, &watchers[index], &observed) == KPB_OK);
-        CHECK(observed.version == 2);
+        CHECK(observed.version == KPB_PROTOCOL_VERSION_MAX);
     }
     CHECK(kpb_attach(runtime_dir, session_id, 30, 100, 0, 0, &connection) == KPB_OK);
 
@@ -956,7 +968,7 @@ capture_run(const char *session_id, capture *out, size_t observers) {
             sent_b = true;
         }
         wait_readable(connection.fd);
-        CHECK(kpb_receive(
+        CHECK(receive_event(
             &connection, out->bytes + out->used,
             sizeof out->bytes - out->used, &event) == KPB_OK);
         if (event.type == KPB_EVENT_OUTPUT) {
@@ -1006,7 +1018,7 @@ test_busy_refusal_v1(void) {
     used = read_until_replay_done(&first, output, sizeof output);
     while (!memmem(output, used, "READY:", 6)) {
         wait_readable(first.fd);
-        CHECK(kpb_receive(&first, output + used, sizeof output - used, &event) == KPB_OK);
+        CHECK(receive_event(&first, output + used, sizeof output - used, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_OUTPUT);
         used += event.size;
     }
@@ -1014,7 +1026,7 @@ test_busy_refusal_v1(void) {
     /* Attach is fire-and-forget, so the refusal arrives as the first frame. */
     CHECK(kpb_attach(runtime_dir, "busy-v1", 24, 80, 0, 0, &second) == KPB_OK);
     wait_readable(second.fd);
-    CHECK(kpb_receive(&second, refusal, sizeof refusal, &event) == KPB_OK);
+    CHECK(receive_event(&second, refusal, sizeof refusal, &event) == KPB_OK);
     CHECK(event.type == KPB_EVENT_ERROR);
     CHECK(event.size == sizeof expected - 1);
     CHECK(memcmp(refusal, expected, sizeof expected - 1) == 0);
@@ -1024,7 +1036,7 @@ test_busy_refusal_v1(void) {
     CHECK(kpb_send_input(&first, "still-here\n", 11) == KPB_OK);
     while (!memmem(output, used, "GOT=still-here:", 15)) {
         wait_readable(first.fd);
-        CHECK(kpb_receive(&first, output + used, sizeof output - used, &event) == KPB_OK);
+        CHECK(receive_event(&first, output + used, sizeof output - used, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_OUTPUT);
         used += event.size;
     }
@@ -1260,7 +1272,7 @@ read_until(kpb_connection *connection, unsigned char *out, size_t used,
     while (!memmem(out, used, needle, size)) {
         kpb_event event;
         wait_readable(connection->fd);
-        CHECK(kpb_receive(connection, out + used, capacity - used, &event) == KPB_OK);
+        CHECK(receive_event(connection, out + used, capacity - used, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_OUTPUT);
         used += event.size;
         CHECK(used < capacity);
@@ -1613,7 +1625,7 @@ test_slow_reader_keeps_replay_tail_and_exit(void) {
     while (true) {
         kpb_event event;
         wait_readable(connection.fd);
-        CHECK(kpb_receive(&connection, buffer, sizeof buffer, &event) == KPB_OK);
+        CHECK(receive_event(&connection, buffer, sizeof buffer, &event) == KPB_OK);
         if (event.type == KPB_EVENT_EXIT) {
             CHECK(replay_done);
             CHECK(WIFEXITED(event.exit_status));
@@ -1710,7 +1722,7 @@ test_observe_does_not_claim_slot(void) {
     spawn_echo_session("noslot", 0);
     for (index = 0; index < 2; index++) {
         CHECK(kpb_observe(runtime_dir, "noslot", &watchers[index], &observed) == KPB_OK);
-        CHECK(observed.version == 2);
+        CHECK(observed.version == KPB_PROTOCOL_VERSION_MAX);
         CHECK(read_until_replay_done(&watchers[index], output, sizeof output) <= sizeof output);
     }
     for (attempt = 0; attempt < 40; attempt++) {
@@ -1755,7 +1767,7 @@ test_observers_receive_identical_bytes(void) {
 
     for (index = 0; index < 3; index++) {
         CHECK(kpb_observe(runtime_dir, "samebytes", &watchers[index], &observed) == KPB_OK);
-        CHECK(observed.version == 2);
+        CHECK(observed.version == KPB_PROTOCOL_VERSION_MAX);
         (void)read_until_replay_done(
             &watchers[index], watcher_bytes[index], sizeof watcher_bytes[index]);
         watcher_used[index] = 0;
@@ -1801,7 +1813,7 @@ test_observer_input_refused(void) {
     /* Hand-built so the library cannot refuse it on our behalf. */
     raw_send_refused_frame(watcher.fd, KPB_FRAME_INPUT, "OBS_INJECT\n", 11);
     wait_readable(watcher.fd);
-    CHECK(kpb_receive(&watcher, refusal, sizeof refusal, &event) == KPB_OK);
+    CHECK(receive_event(&watcher, refusal, sizeof refusal, &event) == KPB_OK);
     CHECK(event.type == KPB_EVENT_ERROR);
     CHECK(event.size == strlen(KPB_ERROR_READ_ONLY));
     CHECK(memcmp(refusal, KPB_ERROR_READ_ONLY, event.size) == 0);
@@ -1864,7 +1876,7 @@ test_observer_resize_refused(void) {
     wire.ypixel = 0;
     raw_send_refused_frame(watcher.fd, KPB_FRAME_RESIZE, &wire, sizeof wire);
     wait_readable(watcher.fd);
-    CHECK(kpb_receive(&watcher, refusal, sizeof refusal, &event) == KPB_OK);
+    CHECK(receive_event(&watcher, refusal, sizeof refusal, &event) == KPB_OK);
     CHECK(event.type == KPB_EVENT_ERROR);
     CHECK(event.size == strlen(KPB_ERROR_READ_ONLY));
     CHECK(kpb_query_status(runtime_dir, "noresize", &status) == KPB_OK);
@@ -1915,7 +1927,7 @@ test_stalled_observer_does_not_wedge_pane(void) {
         kpb_event event;
         size_t byte_index;
         wait_readable(client.fd);
-        CHECK(kpb_receive(&client, buffer, sizeof buffer, &event) == KPB_OK);
+        CHECK(receive_event(&client, buffer, sizeof buffer, &event) == KPB_OK);
         if (event.type == KPB_EVENT_OUTPUT) {
             for (byte_index = 0; byte_index < event.size; byte_index++) {
                 if (buffer[byte_index] == 'x') x_count++;
@@ -1983,7 +1995,7 @@ test_observer_capacity(void) {
 
     for (index = 0; index < KPB_OBSERVER_MAX; index++) {
         CHECK(kpb_observe(runtime_dir, "capacity", &watchers[index], &observed) == KPB_OK);
-        CHECK(observed.version == 2);
+        CHECK(observed.version == KPB_PROTOCOL_VERSION_MAX);
         (void)read_until_replay_done(&watchers[index], scratch, sizeof scratch);
     }
     /* The refusal is a decoded result code, not a string match. */
@@ -2195,13 +2207,13 @@ test_version_negotiation(void) {
     /* The frame-format version is the thing that must never move: a status
      * query round-trips only when both sides agree on it exactly. */
     CHECK(kpb_protocol_version() == 1);
-    CHECK(kpb_protocol_version_max() == 2);
+    CHECK(kpb_protocol_version_max() == 3);
 
     spawn_echo_session("negotiate", 0);
     CHECK(kpb_query_status(runtime_dir, "negotiate", &status) == KPB_OK);
 
     CHECK(attach_v2("negotiate", &connection, &result, 0, 0, 0) == KPB_OK);
-    CHECK(result.version == 2);
+    CHECK(result.version == KPB_PROTOCOL_VERSION_MAX);
     (void)read_until_replay_done(&connection, scratch, sizeof scratch);
     kpb_detach(&connection);
     wait_until_detached("negotiate");
@@ -2215,7 +2227,7 @@ test_version_negotiation(void) {
     options.max_version = 65536;
     CHECK(kpb_attach_with_options(
         runtime_dir, "negotiate", &options, &connection, &result) == KPB_OK);
-    CHECK(result.version == 2);
+    CHECK(result.version == KPB_PROTOCOL_VERSION_MAX);
     (void)read_until_replay_done(&connection, scratch, sizeof scratch);
     kpb_detach(&connection);
     wait_until_detached("negotiate");
@@ -2236,7 +2248,7 @@ test_version_negotiation(void) {
     options.max_version = 99;
     CHECK(kpb_attach_with_options(
         runtime_dir, "negotiate", &options, &connection, &result) == KPB_OK);
-    CHECK(result.version == 2);
+    CHECK(result.version == KPB_PROTOCOL_VERSION_MAX);
     (void)read_until_replay_done(&connection, scratch, sizeof scratch);
     kpb_detach(&connection);
     wait_until_detached("negotiate");
@@ -2276,7 +2288,7 @@ test_version_negotiation(void) {
     raw_send_frame(fd, KPB_FRAME_ATTACH, &request, sizeof request);
     raw_read_attach_reply(fd, &reply);
     CHECK(ntohs(reply.result) == KPB_ERR_PROTOCOL);
-    CHECK(ntohs(reply.version) == 2);
+    CHECK(ntohs(reply.version) == KPB_PROTOCOL_VERSION_MAX);
     close(fd);
 
     /* Unknown request flags are rejected rather than silently changing the
@@ -2314,7 +2326,7 @@ test_version_negotiation(void) {
         probe.fd = raw_connect("negotiate");
         raw_send_frame(probe.fd, KPB_FRAME_OBSERVE, &size, sizeof size);
         wait_readable(probe.fd);
-        CHECK(kpb_receive(&probe, scratch, sizeof scratch, &event) == KPB_OK);
+        CHECK(receive_event(&probe, scratch, sizeof scratch, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_ERROR);
         CHECK(event.size == strlen(KPB_ERROR_NEEDS_V2));
         CHECK(memcmp(scratch, KPB_ERROR_NEEDS_V2, event.size) == 0);
@@ -2343,7 +2355,7 @@ test_resume_streams_forward(void) {
 
     spawn_echo_session("resume", 0);
     CHECK(attach_v2("resume", &first, &result, 0, 0, 0) == KPB_OK);
-    CHECK(result.version == 2);
+    CHECK(result.version == KPB_PROTOCOL_VERSION_MAX);
     CHECK(result.resumed == 0);
     used = read_until_replay_done(&first, output, sizeof output);
     used = read_until(&first, output, used, sizeof output, "READY:");
@@ -2499,11 +2511,11 @@ test_receive_reports_a_skipped_oversized_frame(void) {
     connection.fd = sockets[1];
 
     memset(&event, 0xa5, sizeof event);
-    CHECK(kpb_receive(&connection, small, sizeof small, &event) == KPB_ERR_BUFFER);
+    CHECK(receive_event(&connection, small, sizeof small, &event) == KPB_ERR_BUFFER);
     CHECK(event.type == KPB_EVENT_OUTPUT);
     CHECK(event.size == sizeof big);
     /* Framing survives the skip: the next frame is delivered intact. */
-    CHECK(kpb_receive(&connection, small, sizeof small, &event) == KPB_OK);
+    CHECK(receive_event(&connection, small, sizeof small, &event) == KPB_OK);
     CHECK(event.type == KPB_EVENT_OUTPUT);
     CHECK(event.size == 4);
     CHECK(memcmp(small, "tail", 4) == 0);
@@ -2551,7 +2563,7 @@ test_skipped_output_is_recoverable_by_resume(void) {
     while (!replay_done) {
         kpb_result received_result;
         wait_readable(connection.fd);
-        received_result = kpb_receive(&connection, tiny, sizeof tiny, &event);
+        received_result = receive_event(&connection, tiny, sizeof tiny, &event);
         if (received_result == KPB_ERR_BUFFER) {
             CHECK(event.type == KPB_EVENT_OUTPUT);
             CHECK(event.size > sizeof tiny);
@@ -2625,7 +2637,7 @@ test_journal_write_failure_keeps_pane(void) {
         kpb_event event;
         size_t index;
         wait_readable(client.fd);
-        CHECK(kpb_receive(&client, buffer, sizeof buffer, &event) == KPB_OK);
+        CHECK(receive_event(&client, buffer, sizeof buffer, &event) == KPB_OK);
         CHECK(event.type == KPB_EVENT_OUTPUT || event.type == KPB_EVENT_REPLAY_DONE);
         if (event.type != KPB_EVENT_OUTPUT) continue;
         for (index = 0; index < event.size; index++) {
@@ -2651,6 +2663,142 @@ test_journal_write_failure_keeps_pane(void) {
     CHECK(read_until_replay_done(&client, buffer, sizeof buffer) == 0);
     kpb_detach(&client);
     terminate_and_reap("journalfail");
+}
+
+/* A cursor kept from one session must not resume into the next session
+ * started under the same ID: each broker starts in its own epoch. */
+static void
+test_cursor_from_previous_session_falls_back(void) {
+    char *first[] = {"/bin/sh", "-c", "printf FIRST; exec sleep 30", NULL};
+    char *second[] = {"/bin/sh", "-c", "printf SECOND; exec sleep 30", NULL};
+    unsigned char output[4096];
+    kpb_connection connection;
+    kpb_attach_result result;
+    kpb_status status;
+    uint64_t old_epoch;
+    size_t used;
+    int attempt;
+
+    spawn_session("repeat", first, 0);
+    for (attempt = 0; attempt < 300; attempt++) {
+        CHECK(kpb_query_status(runtime_dir, "repeat", &status) == KPB_OK);
+        if (status.journal_bytes >= 5) break;
+        usleep(10000);
+    }
+    CHECK(status.journal_bytes == 5);
+    old_epoch = status.journal_epoch;
+    terminate_and_reap("repeat");
+
+    spawn_session("repeat", second, 0);
+    for (attempt = 0; attempt < 300; attempt++) {
+        CHECK(kpb_query_status(runtime_dir, "repeat", &status) == KPB_OK);
+        if (status.journal_bytes >= 6) break;
+        usleep(10000);
+    }
+    CHECK(status.journal_epoch != old_epoch);
+    CHECK(attach_v2("repeat", &connection, &result, 1, old_epoch, 5) == KPB_OK);
+    CHECK(result.resumed == 0);
+    used = read_until_replay_done(&connection, output, sizeof output);
+    CHECK(memmem(output, used, "SECOND", 6) != NULL);
+    kpb_detach(&connection);
+    terminate_and_reap("repeat");
+}
+
+/* Follow one connection across journal rollover, keeping a cursor the way
+ * the CLI does: start from the attach reply, add each OUTPUT, and replace it
+ * on a CURSOR update.  Returns the protocol version negotiated. */
+static int
+follow_rollover(int max_version, uint64_t *epoch, uint64_t *offset, size_t *cursor_events) {
+    unsigned char buffer[KPB_IO_CHUNK];
+    unsigned char seen[4096];
+    kpb_attach_options options;
+    kpb_connection connection;
+    kpb_attach_result result;
+    size_t used = 0;
+    bool replay_done = false;
+
+    kpb_attach_options_init(&options);
+    options.rows = 30;
+    options.columns = 100;
+    options.max_version = max_version;
+    CHECK(kpb_attach_with_options(
+        runtime_dir, "rollover", &options, &connection, &result) == KPB_OK);
+    *epoch = result.journal_epoch;
+    *offset = result.journal_offset;
+    *cursor_events = 0;
+    /* Past the last output, keep reading until the stream goes quiet: the
+     * cursor update follows the output that rolled the journal over. */
+    while (!replay_done || !memmem(seen, used, "mnop", 4) ||
+           poll(&(struct pollfd){.fd = connection.fd, .events = POLLIN}, 1, 300) > 0) {
+        kpb_event event;
+        wait_readable(connection.fd);
+        CHECK(kpb_receive(&connection, buffer, sizeof buffer, &event) == KPB_OK);
+        if (event.type == KPB_EVENT_REPLAY_DONE) {
+            if (!replay_done) CHECK(kpb_send_input(&connection, "\n", 1) == KPB_OK);
+            replay_done = true;
+        } else if (event.type == KPB_EVENT_CURSOR) {
+            *epoch = event.cursor_epoch;
+            *offset = event.cursor_offset;
+            (*cursor_events)++;
+        } else if (event.type == KPB_EVENT_OUTPUT) {
+            *offset += event.size;
+            CHECK(used + event.size <= sizeof seen);
+            memcpy(seen + used, buffer, event.size);
+            used += event.size;
+        } else {
+            CHECK(event.type == KPB_EVENT_RESET);
+        }
+    }
+    kpb_detach(&connection);
+    wait_until_detached("rollover");
+    return result.version;
+}
+
+/* A protocol-3 connection that stays attached while the journal rolls over
+ * is told the new epoch, so its cursor resumes with nothing to repaint.  A
+ * protocol-2 connection gets no update and falls back to a full replay. */
+static void
+test_cursor_follows_rollover_while_attached(void) {
+    char *command[] = {
+        "/bin/sh", "-c",
+        "stty -echo; printf READY; while read x; do printf abcdefgh; printf ijklmnop; done",
+        NULL};
+    unsigned char output[4096];
+    kpb_connection connection;
+    kpb_attach_result result;
+    kpb_status status;
+    uint64_t epoch;
+    uint64_t offset;
+    size_t updates;
+    int attempt;
+
+    spawn_session("rollover", command, 10);
+    for (attempt = 0; attempt < 300; attempt++) {
+        CHECK(kpb_query_status(runtime_dir, "rollover", &status) == KPB_OK);
+        if (status.journal_bytes >= 5) break;
+        usleep(10000);
+    }
+
+    CHECK(follow_rollover(KPB_PROTOCOL_VERSION_MAX, &epoch, &offset, &updates) == 3);
+    CHECK(updates > 0);
+    CHECK(kpb_query_status(runtime_dir, "rollover", &status) == KPB_OK);
+    CHECK(epoch == status.journal_epoch);
+    CHECK(offset == status.journal_bytes);
+    CHECK(attach_v2("rollover", &connection, &result, 1, epoch, offset) == KPB_OK);
+    CHECK(result.resumed == 1);
+    CHECK(read_until_replay_done(&connection, output, sizeof output) == 0);
+    kpb_detach(&connection);
+    wait_until_detached("rollover");
+
+    CHECK(follow_rollover(2, &epoch, &offset, &updates) == 2);
+    CHECK(updates == 0);
+    CHECK(kpb_query_status(runtime_dir, "rollover", &status) == KPB_OK);
+    CHECK(epoch != status.journal_epoch);
+    CHECK(attach_v2("rollover", &connection, &result, 1, epoch, offset) == KPB_OK);
+    CHECK(result.resumed == 0);
+    (void)read_until_replay_done(&connection, output, sizeof output);
+    kpb_detach(&connection);
+    terminate_and_reap("rollover");
 }
 
 /* An observer owed more history than the replay bound gets a trimmed,
@@ -2682,7 +2830,7 @@ test_observer_replay_truncation_is_flagged(void) {
         kpb_event event;
         size_t index;
         wait_readable(client.fd);
-        CHECK(kpb_receive(&client, buffer, sizeof buffer, &event) == KPB_OK);
+        CHECK(receive_event(&client, buffer, sizeof buffer, &event) == KPB_OK);
         if (event.type != KPB_EVENT_OUTPUT) continue;
         for (index = 0; index < event.size; index++) {
             if (buffer[index] == 'x') x_count++;
@@ -2704,7 +2852,7 @@ test_observer_replay_truncation_is_flagged(void) {
     while (true) {
         kpb_event event;
         wait_readable(watcher.fd);
-        CHECK(kpb_receive(&watcher, buffer, sizeof buffer, &event) == KPB_OK);
+        CHECK(receive_event(&watcher, buffer, sizeof buffer, &event) == KPB_OK);
         if (event.type == KPB_EVENT_REPLAY_DONE) break;
         if (first_payload) {
             /* The trimmed stream is self-correcting: it opens with a reset.
@@ -3107,6 +3255,8 @@ main(int argc, char **argv) {
     RUN(test_skipped_output_is_recoverable_by_resume);
     RUN(test_observer_replay_truncation_is_flagged);
     RUN(test_journal_write_failure_keeps_pane);
+    RUN(test_cursor_from_previous_session_falls_back);
+    RUN(test_cursor_follows_rollover_while_attached);
     RUN(test_tui);
     RUN(test_a_stalled_client_does_not_stop_the_broker);
     RUN(test_a_write_stalled_client_does_not_stop_the_broker);

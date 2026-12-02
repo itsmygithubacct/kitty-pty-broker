@@ -119,6 +119,25 @@ journal; anything else silently becomes a full replay, reported by the absence
 of the resumed flag. Resume never widens what a peer can see: it can only ask
 for less than a full replay.
 
+Each broker starts its journal in a fresh random epoch, so a cursor kept from an
+earlier session under the same ID never matches its replacement and falls back
+to a full replay instead of skipping the new session's first bytes.
+
+The CLI advances its printed cursor only by bytes actually written to stdout,
+so a consumer that resumes after a failed write is sent the undelivered bytes
+again.
+
+### Cursor updates (version 3)
+
+Version 3 is version 2 plus one frame. When the journal rolls over while a
+version 3 peer is attached, the broker sends `CURSOR` (16 bytes: epoch and
+offset) right after the output that caused it, and when a pending replay
+restarts in a new epoch. The peer replaces its cursor with that value
+(`KPB_EVENT_CURSOR` in the library), so a connection that saw every byte can
+resume with nothing to repaint. The negotiated version is the lower of the two
+peers' maxima, so a version 2 peer never receives the frame; its cursor stays in
+the old epoch, and resuming from it falls back to a full replay.
+
 ### Observers
 
 - Read-only, enforced by the broker rather than by the client's restraint. Any

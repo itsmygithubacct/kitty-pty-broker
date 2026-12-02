@@ -48,7 +48,11 @@ enum kpb_frame_type {
      * every consumer that counts received bytes two ahead of the truth, so a
      * later resume from that offset silently skipped two bytes of real
      * output. */
-    KPB_FRAME_RESET = 15
+    KPB_FRAME_RESET = 15,
+    /* Session protocol 3 only: the peer's cursor is now this
+     * kpb_wire_cursor.  Sent after the output that rolled the journal over,
+     * and when a pending replay restarts in a new epoch. */
+    KPB_FRAME_CURSOR = 16
 };
 
 /* Attach modes, carried in kpb_wire_attach.mode. */
@@ -123,6 +127,13 @@ _Static_assert(
 typedef struct {
     uint32_t wait_status;
 } kpb_wire_exit;
+
+typedef struct {
+    uint64_t journal_epoch;
+    uint64_t journal_offset;
+} kpb_wire_cursor;
+
+_Static_assert(sizeof(kpb_wire_cursor) == 16, "cursor update must be 16 bytes");
 
 typedef struct {
     uint32_t version;

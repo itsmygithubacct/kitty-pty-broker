@@ -125,4 +125,31 @@ for output in "$work/status.txt" "$work/list.txt"; do
     fi
 done
 
+# A failed stdout write must not advance the printed resume cursor past the
+# bytes that were never delivered.
+"$cli" --runtime-dir "$work/rt" run --id full -- sh -c 'printf HELLO; exec sleep 5' \
+    </dev/null >/dev/null 2>&1
+attempt=0
+until "$cli" --runtime-dir "$work/rt" status full --json | grep -q '"journal_bytes":5,'; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 100 ]; then
+        echo "session never printed HELLO" >&2
+        exit 1
+    fi
+    sleep 0.05
+done
+epoch=$("$cli" --runtime-dir "$work/rt" status full --json |
+    sed -n 's/.*"journal_epoch":\([0-9]*\).*/\1/p')
+"$cli" --runtime-dir "$work/rt" observe full </dev/null >/dev/full 2>"$work/full.err"
+if ! grep -q "cursor=$epoch:0\$" "$work/full.err"; then
+    printf 'cursor advanced past a failed write: %s\n' "$(cat "$work/full.err")" >&2
+    exit 1
+fi
+resumed=$("$cli" --runtime-dir "$work/rt" observe full --from "$epoch:0" </dev/null 2>/dev/null)
+"$cli" --runtime-dir "$work/rt" kill full >/dev/null 2>&1
+if [ "$resumed" != HELLO ]; then
+    printf 'resuming from the printed cursor lost output: %s\n' "$resumed" >&2
+    exit 1
+fi
+
 printf 'kitty-pty-broker CLI runtime tests passed\n'

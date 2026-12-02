@@ -18,7 +18,12 @@ extern "C" {
  * never claim the read-write slot, never reach the PTY, and are disconnected
  * rather than buffered when they fall behind. */
 #define KPB_OBSERVER_MAX 8
-#define KPB_PROTOCOL_VERSION_MAX 2
+/* Session protocol 3 adds cursor updates: when the journal rolls over while
+ * a peer is attached, the broker sends KPB_EVENT_CURSOR, ordered with output,
+ * carrying the new epoch and the position reached.  A version-2 peer gets no
+ * such update; its cursor stays in the old epoch and a resume from it falls
+ * back to a full replay. */
+#define KPB_PROTOCOL_VERSION_MAX 3
 
 /* The most history an observer is given on attach.  Beyond this the replay is
  * trimmed to the newest bytes, prefixed with a terminal reset, and reported as
@@ -120,13 +125,19 @@ typedef enum {
      * Distinct from KPB_EVENT_OUTPUT because it occupies no journal position:
      * a consumer tracking its offset must write these bytes and NOT count
      * them. */
-    KPB_EVENT_RESET = 5
+    KPB_EVENT_RESET = 5,
+    /* Session protocol 3: the caller's resume cursor is now
+     * (cursor_epoch, cursor_offset) at this point in the stream.  Replace the
+     * cursor rather than adding to it; it occupies no position itself. */
+    KPB_EVENT_CURSOR = 6
 } kpb_event_type;
 
 typedef struct {
     kpb_event_type type;
     size_t size;
     int exit_status;
+    uint64_t cursor_epoch;
+    uint64_t cursor_offset;
 } kpb_event;
 
 typedef enum {

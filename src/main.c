@@ -75,6 +75,23 @@ parse_storage_limit(const char *text, uint64_t *value) {
         *value <= INT64_MAX ? 0 : -1;
 }
 
+/* write_all_fd that reports how much it wrote before failing. */
+static int
+write_counted(int fd, const void *data, size_t size, size_t *written) {
+    const unsigned char *cursor = data;
+    *written = 0;
+    while (*written < size) {
+        ssize_t count = write(fd, cursor + *written, size - *written);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (count == 0) return -1;
+        *written += (size_t)count;
+    }
+    return 0;
+}
+
 /* `options` NULL keeps the plain version-1 attach that every existing caller
  * uses, which is also what makes this safe against a broker left running by a
  * previous build. */
@@ -196,11 +213,21 @@ bridge(
                 break;
             }
             if (event.type == KPB_EVENT_OUTPUT) {
-                cursor_offset += event.size;
-                if (write_all_fd(STDOUT_FILENO, buffer, event.size) < 0) {
+                /* The cursor advances only by what reached stdout, so a
+                 * consumer resuming from the printed cursor after a failed
+                 * write is sent the undelivered bytes again. */
+                size_t written = 0;
+                int failed = write_counted(STDOUT_FILENO, buffer, event.size, &written);
+                cursor_offset += written;
+                if (failed) {
                     exit_code = 1;
                     break;
                 }
+            } else if (event.type == KPB_EVENT_CURSOR) {
+                /* The journal rolled over while attached (protocol 3): the
+                 * broker says where this stream now stands. */
+                cursor_epoch = event.cursor_epoch;
+                cursor_offset = event.cursor_offset;
             } else if (event.type == KPB_EVENT_RESET) {
                 /* Written but deliberately not counted: it holds no journal
                  * position, and adding it would push cursor_offset past the
