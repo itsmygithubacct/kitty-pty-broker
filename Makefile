@@ -91,10 +91,10 @@ benchmark: $(BENCHMARK)
 	"$(BENCHMARK)"
 
 compatibility:
-	./tests/mixed_version.sh
-	./tests/terminate_compat.sh
-	python3 tests/test_recorded_compat.py
-	bash tests/selector_compat.sh
+	MAKE="$(MAKE)" ./tests/mixed_version.sh
+	MAKE="$(MAKE)" ./tests/terminate_compat.sh
+	MAKE="$(MAKE)" python3 tests/test_recorded_compat.py
+	MAKE="$(MAKE)" bash tests/selector_compat.sh
 
 $(FUZZ): tests/fuzz_protocol.c src/kitty_pty_broker.c src/selector.inc src/internal.h src/protocol.h include/kitty_pty_broker.h | $(BUILD_DIR)
 	$(FUZZ_CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -Werror \
