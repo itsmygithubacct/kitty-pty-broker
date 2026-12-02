@@ -122,6 +122,10 @@ typedef struct {
     int journal_fd;
     int transcript_fd;
     int client_fd;
+    /* The session directory, flock()ed by kpb_spawn before its reservation
+     * became visible and held for the broker's lifetime: proof to a reaper
+     * that a directory without metadata is still owned. */
+    int reservation_fd;
     pid_t child_pid;
     uint64_t started_millis;
     uint64_t journal_bytes;
@@ -2055,6 +2059,8 @@ cleanup_server(server_state *server) {
     unlink(server->paths.journal_path);
     unlink(server->paths.metadata_path);
     rmdir(server->paths.session_dir);
+    if (server->reservation_fd >= 0) close(server->reservation_fd);
+    server->reservation_fd = -1;
 }
 
 static int
@@ -2108,7 +2114,7 @@ static bool
 server_owns_fd(const server_state *server, int ready_fd, int fd) {
     return fd <= STDERR_FILENO || fd == ready_fd || fd == server->listener_fd ||
         fd == server->pty_fd || fd == server->journal_fd ||
-        fd == server->transcript_fd;
+        fd == server->transcript_fd || fd == server->reservation_fd;
 }
 
 /* kpb_spawn() is a library boundary, so its caller may have arbitrary open
@@ -2150,7 +2156,12 @@ close_inherited_fds(server_state *server, int ready_fd) {
 }
 
 static int
-server_main(const kpb_spawn_options *options, const char *session_id, int ready_fd) {
+server_main(
+    const kpb_spawn_options *options,
+    const char *session_id,
+    int ready_fd,
+    int reservation_fd
+) {
     server_state server;
     server_ready ready;
     int null_fd;
@@ -2158,6 +2169,7 @@ server_main(const kpb_spawn_options *options, const char *session_id, int ready_
     memset(&server, 0, sizeof server);
     server.listener_fd = server.pty_fd = server.journal_fd = server.client_fd = -1;
     server.transcript_fd = -1;
+    server.reservation_fd = reservation_fd;
     {
         /* Before the first goto fail: memset leaves these at 0, and
          * cleanup_server would then close descriptor 0. */
@@ -2254,6 +2266,7 @@ server_main(const kpb_spawn_options *options, const char *session_id, int ready_
         close(server.listener_fd);
         close(server.journal_fd);
         if (server.transcript_fd >= 0) close(server.transcript_fd);
+        close(server.reservation_fd);
         if (chdir(options->cwd) != 0) _exit(126);
         setenv("KITTY_PTY_BROKER", "1", 1);
         setenv("KITTY_PTY_BROKER_SESSION", session_id, 1);
@@ -2373,8 +2386,25 @@ open_private_sessions_dir(const session_paths *paths) {
     return sessions_fd;
 }
 
+/* A directory without metadata is a reservation: kpb_spawn creates it and
+ * flock()s it under the sessions lock, and the broker it starts holds that
+ * lock from then until it exits, past the point where it publishes metadata.
+ * So a metadata-less directory whose lock is free belongs to nobody - its
+ * launcher or broker died mid-startup - and would otherwise block its ID
+ * forever.  The lock is per open file description, so taking it here
+ * conflicts with any live holder; it goes away with session_fd. */
+static bool
+reservation_abandoned(int session_fd) {
+    struct stat metadata;
+    if (fstatat(session_fd, "metadata", &metadata, AT_SYMLINK_NOFOLLOW) == 0 ||
+        errno != ENOENT) {
+        return false;
+    }
+    return flock(session_fd, LOCK_EX | LOCK_NB) == 0;
+}
+
 /* Reap the session directory `name` under a verified sessions directory if
- * its metadata proves the broker gone.  Every step is relative to verified
+ * its metadata proves the broker gone, or it is an abandoned reservation.  Every step is relative to verified
  * descriptors and refuses symbolic links, so nothing outside the session
  * directory can be touched.  Best-effort, and rmdir is the commit point: it
  * fails if anything unexpected is still inside, which is the safe direction.
@@ -2384,7 +2414,8 @@ static void
 reap_session_if_stale(int sessions_fd, const char *name) {
     int session_fd = openat(sessions_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (session_fd < 0) return;
-    if (private_directory_fd(session_fd) && session_is_stale_at(session_fd)) {
+    if (private_directory_fd(session_fd) &&
+        (session_is_stale_at(session_fd) || reservation_abandoned(session_fd))) {
         (void)unlinkat(session_fd, "control.sock", 0);
         (void)unlinkat(session_fd, "journal.bin", 0);
         (void)unlinkat(session_fd, "metadata", 0);
@@ -2423,6 +2454,7 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
     server_ready ready;
     kpb_result result;
     struct stat existing;
+    int reservation_fd = -1;
     if (!options || !options->runtime_dir || !options->cwd ||
         !options->argv || !options->argv[0]) {
         return KPB_ERR_INVALID;
@@ -2474,10 +2506,23 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
             close(lock_fd);
             return taken ? KPB_ERR_EXISTS : KPB_ERR_SYSTEM;
         }
+        /* Lock the reservation before any reaper can see it.  The broker
+         * inherits this open file description and holds it for life. */
+        reservation_fd = openat(
+            lock_fd, session_id, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (reservation_fd < 0 || flock(reservation_fd, LOCK_EX | LOCK_NB) != 0) {
+            int saved = errno;
+            if (reservation_fd >= 0) close(reservation_fd);
+            (void)unlinkat(lock_fd, session_id, AT_REMOVEDIR);
+            close(lock_fd);
+            errno = saved;
+            return KPB_ERR_SYSTEM;
+        }
         close(lock_fd);
     }
     if (pipe2(ready_pipe, O_CLOEXEC) != 0) {
         rmdir(paths.session_dir);
+        close(reservation_fd);
         return KPB_ERR_SYSTEM;
     }
     pid = fork();
@@ -2486,6 +2531,7 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
         close(ready_pipe[0]);
         close(ready_pipe[1]);
         rmdir(paths.session_dir);
+        close(reservation_fd);
         errno = saved;
         return KPB_ERR_SYSTEM;
     }
@@ -2504,10 +2550,13 @@ kpb_spawn(const kpb_spawn_options *options, kpb_status *status) {
             (void)write_all_fd(ready_pipe[1], &ready, sizeof ready);
             _exit(255);
         }
-        if (broker == 0) _exit(server_main(options, session_id, ready_pipe[1]));
+        if (broker == 0) {
+            _exit(server_main(options, session_id, ready_pipe[1], reservation_fd));
+        }
         _exit(0);
     }
     close(ready_pipe[1]);
+    close(reservation_fd);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
         /* retry; ECHILD means the caller's own handler reaped it */
     }

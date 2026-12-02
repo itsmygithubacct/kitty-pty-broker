@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -51,6 +52,7 @@ static const char *test_program;
 static void wait_for_session_end(const char *session_id);
 static void wait_for_pid_gone(pid_t pid);
 static void terminate_and_reap(const char *session_id);
+static void write_test_file(const char *directory, const char *name, const char *text);
 static void raw_write(int fd, const void *data, size_t size);
 
 static void
@@ -2739,11 +2741,42 @@ test_dead_session_directory_is_reaped(void) {
     CHECK(lstat(session_dir, &probe) != 0 && errno == ENOENT);
 }
 
+/* A launcher or broker that dies between reserving a session directory and
+ * publishing its metadata leaves a directory with no metadata and nobody
+ * holding its reservation lock.  That must not reserve a stable ID forever:
+ * respawning the ID, or listing, reclaims it. */
+static void
+test_interrupted_reservation_is_reclaimed(void) {
+    char *command[] = {"/bin/sh", "-c", "sleep 3600", NULL};
+    char session_dir[KPB_PATH_MAX];
+    kpb_spawn_options options;
+    struct stat probe;
+
+    CHECK(snprintf(
+        session_dir, sizeof session_dir, "%s/sessions/interrupted",
+        runtime_dir) < (int)sizeof session_dir);
+    kpb_spawn_options_init(&options);
+    options.runtime_dir = runtime_dir;
+    options.session_id = "interrupted";
+    options.cwd = "/tmp";
+    options.argv = command;
+
+    /* Left behind after mkdir, with a journal the dead broker had opened. */
+    CHECK(mkdir(session_dir, 0700) == 0);
+    write_test_file(session_dir, "journal.bin", "partial");
+    CHECK(kpb_spawn(&options, NULL) == KPB_OK);
+    terminate_and_reap("interrupted");
+
+    CHECK(mkdir(session_dir, 0700) == 0);
+    CHECK(kpb_list(runtime_dir, ignore_session, NULL) == KPB_OK);
+    CHECK(lstat(session_dir, &probe) != 0 && errno == ENOENT);
+}
+
 /* Reaping must never take a live session, so everything short of proof is
  * left alone: a running session, a directory whose recorded broker pid still
  * exists even though nothing answers its socket, and a directory with no
- * metadata at all (a spawn may be mid-flight) all survive a list walk and
- * all keep blocking their IDs. */
+ * metadata whose reservation lock is held (a spawn is mid-flight) all survive
+ * a list walk and all keep blocking their IDs. */
 static void
 test_reaping_never_removes_a_live_session(void) {
     char *command[] = {"/bin/sh", "-c", "sleep 3600", NULL};
@@ -2755,6 +2788,7 @@ test_reaping_never_removes_a_live_session(void) {
     kpb_status status;
     struct stat probe;
     FILE *stream;
+    int bare_fd;
 
     kpb_spawn_options_init(&options);
     options.runtime_dir = runtime_dir;
@@ -2787,6 +2821,9 @@ test_reaping_never_removes_a_live_session(void) {
         bare_dir, sizeof bare_dir, "%s/sessions/bare",
         runtime_dir) < (int)sizeof bare_dir);
     CHECK(mkdir(bare_dir, 0700) == 0);
+    bare_fd = open(bare_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(bare_fd >= 0);
+    CHECK(flock(bare_fd, LOCK_EX | LOCK_NB) == 0);
 
     CHECK(kpb_list(runtime_dir, ignore_session, NULL) == KPB_OK);
 
@@ -2803,6 +2840,7 @@ test_reaping_never_removes_a_live_session(void) {
 
     CHECK(unlink(hollow_metadata) == 0);
     CHECK(rmdir(hollow_dir) == 0);
+    CHECK(close(bare_fd) == 0);
     CHECK(rmdir(bare_dir) == 0);
     terminate_and_reap("alive");
 }
@@ -3003,6 +3041,7 @@ main(int argc, char **argv) {
     RUN(test_terminate);
     RUN(test_dead_session_directory_is_reaped);
     RUN(test_reaping_never_removes_a_live_session);
+    RUN(test_interrupted_reservation_is_reclaimed);
     RUN(test_reaping_stays_inside_private_directories);
     {
         char sessions[4096];

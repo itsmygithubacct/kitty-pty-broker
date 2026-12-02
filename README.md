@@ -241,8 +241,11 @@ threads die with their process.
 A session lost that way does not leave permanent garbage, though: the session
 directory's metadata records the broker's pid, and a later `list` or a respawn
 under the same ID removes the directory once that process is provably gone.
-Anything short of proof — metadata missing or a pid that still exists — leaves
-the directory untouched, so a live session is never reaped. Proof, removal, and
+Anything short of proof — unreadable metadata or a pid that still exists —
+leaves the directory untouched, so a live session is never reaped. A directory
+without metadata is a reservation: the spawning call locks it before anyone can
+see it and the broker holds that lock for its whole life, so one whose lock is
+free was abandoned mid-startup and is reclaimed rather than blocking its ID. Proof, removal, and
 recreation are serialised through a lock on the sessions directory, so two
 concurrent respawns of the same ID cannot reap each other's fresh session.
 Reaping happens only inside runtime, sessions and session directories that are
