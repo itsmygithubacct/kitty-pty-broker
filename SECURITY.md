@@ -6,9 +6,18 @@ Protocol v2 lets processes attach to a pane read-only, alongside the single
 read-write frontend. That is a new class of peer with access to a live
 terminal, so it deserves an argument rather than an assurance.
 
-The claim being defended: **an observer can see what the pane displays, and
-can do nothing else.** Everything below names the mechanism, so a reader can
-check it instead of believing it.
+The claim being defended: **an observer connection can see what the pane
+displays, and can do nothing else.** Everything below names the mechanism, so a
+reader can check it instead of believing it.
+
+Read-only is a property of a *connection*, not of the process that opened it.
+The broker admits peers by uid alone and records no identity beyond that, so the
+same process - or any other process running as the owner - can open a control
+connection, send input, resize or terminate the pane, exactly as the owner can.
+Observer mode protects against a mistake in a component that only ever asks to
+observe; it does not confine a viewer you do not trust. For that, run the viewer
+under separate credentials, or put a restricted intermediary between it and the
+broker that holds the owner's socket and forwards only observe traffic.
 
 ## What an observer is assumed to be
 
@@ -17,8 +26,10 @@ accept (`peer_is_owner`, `src/kitty_pty_broker.c`) and a peer with a different
 uid is closed before it can send anything. Connecting clients perform the same
 check on the broker, so a planted socket from another uid cannot forge status
 or terminal output. This is not a boundary between users; it is a boundary
-between **roles**: something that should watch a pane versus something that
-should drive it.
+between **roles** on individual connections: something that should watch a pane
+versus something that should drive it. Every claim below is about what can be
+done *through an observer connection*; none of them limits what the process
+behind it can do over a connection of its own.
 
 That distinction matters because the multiplexer attaches as an observer. A
 bug there should not become control of the shell.

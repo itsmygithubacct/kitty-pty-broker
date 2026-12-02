@@ -1831,6 +1831,30 @@ test_observer_input_refused(void) {
     terminate_and_reap("readonly");
 }
 
+/* SECURITY.md's scope, made executable: read-only belongs to the observer
+ * connection, not to the process holding it.  The same process can open a
+ * control connection beside it and drive the pane. */
+static void
+test_observer_scope_is_per_connection(void) {
+    kpb_connection watcher;
+    kpb_connection client;
+    static unsigned char output[65536];
+    unsigned char scratch[256];
+    size_t used;
+
+    spawn_echo_session("scope", 0);
+    CHECK(kpb_observe(runtime_dir, "scope", &watcher, NULL) == KPB_OK);
+    (void)read_until_replay_done(&watcher, scratch, sizeof scratch);
+    CHECK(kpb_attach(runtime_dir, "scope", 30, 100, 0, 0, &client) == KPB_OK);
+    used = read_until_replay_done(&client, output, sizeof output);
+    used = read_until(&client, output, used, sizeof output, "READY:");
+    CHECK(kpb_send_input(&client, "SCOPE\n", 6) == KPB_OK);
+    (void)read_until(&client, output, used, sizeof output, "GOT=SCOPE:");
+    close(watcher.fd);
+    kpb_detach(&client);
+    terminate_and_reap("scope");
+}
+
 /* An observer can neither resize at admission nor by sending a resize. */
 static void
 test_observer_resize_refused(void) {
@@ -3484,6 +3508,7 @@ main(int argc, char **argv) {
     RUN(test_observe_does_not_claim_slot);
     RUN(test_observers_receive_identical_bytes);
     RUN(test_observer_input_refused);
+    RUN(test_observer_scope_is_per_connection);
     RUN(test_observer_resize_refused);
     RUN(test_stalled_observer_does_not_wedge_pane);
     RUN(test_observer_capacity);

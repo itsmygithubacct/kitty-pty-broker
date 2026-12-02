@@ -81,9 +81,13 @@ are consumed locally and `Ctrl-]` leaves. `SIGWINCH` is ignored, so watching a
 pane cannot resize it. Any number of observers may watch a pane that is already
 attached, or one that is not attached at all.
 
-Both `attach` and `observe` print `cursor=EPOCH:OFFSET` to stderr on exit. Pass
-that back as `--resume` or `--from` to continue where you stopped instead of
-repainting from the start of the journal.
+`observe`, and `attach` with `--resume`, print `cursor=EPOCH:OFFSET` to stderr
+on exit. Pass that back as `--resume` or `--from` to continue where you stopped
+instead of repainting from the start of the journal. Plain `attach ID` and
+`run` keep the version 1 path, which works against brokers from any build but
+tracks no cursor and prints none. To get a cursor from a first read-write
+attach, start it as `attach ID --resume 0:0`: a cursor that matches nothing is
+simply a full replay, and the version 2 attach then reports where it ended.
 
 ## Protocol version 2
 

@@ -188,4 +188,21 @@ while [ "$round" -lt 12 ]; do
 done
 exec 3<&-
 
+# The README's cursor contract: plain attach (version 1) prints no cursor,
+# and `attach ID --resume 0:0` is the documented way to get one.
+"$cli" --runtime-dir "$work/rt" run --id cursor -- sh -c 'printf HI; exec sleep 5' \
+    </dev/null >/dev/null 2>&1
+"$cli" --runtime-dir "$work/rt" attach cursor </dev/null >/dev/null 2>"$work/plain.err"
+"$cli" --runtime-dir "$work/rt" attach cursor --resume 0:0 \
+    </dev/null >/dev/null 2>"$work/resume.err"
+"$cli" --runtime-dir "$work/rt" kill cursor >/dev/null 2>&1
+if grep -q 'cursor=' "$work/plain.err"; then
+    echo "plain attach printed a cursor the README says it does not" >&2
+    exit 1
+fi
+if ! grep -q 'cursor=[0-9]*:[0-9]*$' "$work/resume.err"; then
+    echo "attach --resume 0:0 printed no cursor" >&2
+    exit 1
+fi
+
 printf 'kitty-pty-broker CLI runtime tests passed\n'
