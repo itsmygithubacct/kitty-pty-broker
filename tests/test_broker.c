@@ -2596,16 +2596,18 @@ test_observer_replay_truncation_is_flagged(void) {
     size_t x_count = 0;
     size_t replayed = 0;
     bool first_payload = true;
-    static const char done_marker[] = "WRITER_DONE";
+    static const char done_marker[] = "WRITER_DONE\r\n";
     size_t done_matched = 0;
     bool done_seen = false;
 
     /* An unbounded journal, so the only trimming is the observer's. */
     spawn_session("truncate", command, 0);
     CHECK(kpb_attach(runtime_dir, "truncate", 30, 100, 0, 0, &client) == KPB_OK);
-    /* The writer prints WRITER_DONE after its last 'x'; only once that has
-     * arrived is the child blocked on read and the journal finished growing.
-     * Sampling status after the last 'x' alone raced the trailer. */
+    /* The writer prints WRITER_DONE and a newline after its last 'x'; only
+     * once the whole trailer has arrived - the PTY turns the newline into
+     * CR LF, which can come in a later chunk - is the child blocked on read
+     * and the journal finished growing.  Sampling status any earlier raced
+     * the trailer. */
     while (x_count < WRITER_CHILD_BYTES || !done_seen) {
         kpb_event event;
         size_t index;
