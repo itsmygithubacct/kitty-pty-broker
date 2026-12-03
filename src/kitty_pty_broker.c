@@ -851,6 +851,7 @@ read_open_file(int fd, char *buffer, size_t capacity) {
     return (ssize_t)used;
 }
 
+#if !defined(__FreeBSD__)
 /* For /proc files.  Opened without blocking and checked to be a regular file
  * AFTER it is open (fstat on the descriptor, never a path check first): a FIFO
  * where a regular file belongs would otherwise block the open or the read. */
@@ -866,6 +867,7 @@ read_small_file(const char *path, char *buffer, size_t capacity) {
     }
     return read_open_file(fd, buffer, capacity);
 }
+#endif
 
 #define KPB_IDENTITY_FILE_MAX 4096
 
@@ -896,6 +898,21 @@ read_identity_file(const char *path, char *buffer, size_t capacity) {
 /* The kernel's identifier for this boot.  Together with a pid and that
  * process's start time it names one process uniquely across reboots and pid
  * reuse, which a bare pid cannot. */
+#if defined(__FreeBSD__)
+/* FreeBSD (15.1) keeps a random 16-byte boot identifier in kern.boot_id; it is
+ * written here in the same lowercase 8-4-4-4-12 form Linux uses. */
+static int
+current_boot_id(char output[64]) {
+    unsigned char id[16];
+    size_t length = sizeof id;
+    if (sysctlbyname("kern.boot_id", id, &length, NULL, 0) != 0 || length != sizeof id) return -1;
+    snprintf(output, 64,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+             id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]);
+    return 0;
+}
+#else
 static int
 current_boot_id(char output[64]) {
     char data[96];
@@ -914,7 +931,38 @@ current_boot_id(char output[64]) {
     memcpy(output, data, (size_t)size + 1);
     return 0;
 }
+#endif
 
+#if defined(__FreeBSD__)
+/* FreeBSD: the process's start in microseconds since boot.  The kernel
+ * reports ki_start as boottime plus the start's uptime, and boottime moves
+ * when the clock is stepped, so boottime is taken off again: the value then
+ * stays put for one process, like Linux's ticks since boot, and is new for a
+ * reused pid.  Values are compared only with ones read on the same host. */
+static int
+process_start_ticks(long pid, uint64_t *ticks) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    struct kinfo_proc process;
+    struct timeval boot;
+    size_t length = sizeof process;
+    size_t boot_length = sizeof boot;
+    int64_t start, booted;
+    if (pid <= 0 || pid > INT_MAX) return -1;
+    if (sysctl(mib, 4, &process, &length, NULL, 0) != 0 || length != sizeof process ||
+        process.ki_structsize != (int)sizeof process || process.ki_pid != (pid_t)pid) {
+        return -1;
+    }
+    if (sysctlbyname("kern.boottime", &boot, &boot_length, NULL, 0) != 0 ||
+        boot_length != sizeof boot) {
+        return -1;
+    }
+    start = (int64_t)process.ki_start.tv_sec * 1000000 + process.ki_start.tv_usec;
+    booted = (int64_t)boot.tv_sec * 1000000 + boot.tv_usec;
+    if (start < booted) return -1;
+    *ticks = (uint64_t)(start - booted);
+    return 0;
+}
+#else
 /* Field 22 of /proc/PID/stat: the process's start time in clock ticks since
  * boot.  The command name (field 2) is parenthesised and may itself contain
  * spaces and parentheses, so fields are counted from the LAST ')'. */
@@ -946,6 +994,7 @@ process_start_ticks(long pid, uint64_t *ticks) {
     *ticks = (uint64_t)value;
     return 0;
 }
+#endif
 
 static int
 utf8_character_size(const unsigned char *s) {
