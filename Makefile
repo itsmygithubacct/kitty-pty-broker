@@ -67,6 +67,7 @@ test: $(TEST) $(CLI)
 	$(TEST_ENVIRONMENT) "$(TEST)"
 	sh tests/test_cli.sh "$(CLI)"
 	sh tests/test_sanitizer_check.sh
+	BUILD_DIR="$(BUILD_DIR)" sh tests/test_prefix.sh >/dev/null
 
 benchmark: $(BENCHMARK)
 	"$(BENCHMARK)"
